@@ -21,8 +21,8 @@ const els = {
   status: $('status-conexao'), lobby: $('lobby'), sala: $('sala'),
   nome: $('nome'), codigo: $('codigo'), lobbyErro: $('lobby-erro'),
   salaCodigo: $('sala-codigo'), salaErro: $('sala-erro'),
-  video: $('video'), palco: $('palco'), palcoVazio: $('palco-vazio'),
-  palcoMsg: $('palco-msg'), aoVivo: $('ao-vivo'), aoVivoQuem: $('ao-vivo-quem'),
+  videos: $('videos'), palco: $('palco'), palcoVazio: $('palco-vazio'),
+  palcoMsg: $('palco-msg'),
   btnTransmitir: $('btn-transmitir'), btnParar: $('btn-parar'),
   participantes: $('participantes'), qtd: $('qtd'),
   chat: $('chat'), chatInput: $('chat-input'),
@@ -38,8 +38,13 @@ let selfId = null;
 let roomCode = null;
 let participants = new Map(); // id -> {id,name,broadcasting}
 let localStream = null;       // minha tela, quando eu transmito
-let peers = new Map();        // participantId -> RTCPeerConnection
-let pendingIce = new Map();   // participantId -> [candidate,...] antes do remoteDescription
+let maxBroadcasters = 4;      // limite de transmissores simultâneos (vem do servidor)
+// Uma conexão por direção: "out:<id>" = eu envio minha tela para a pessoa;
+// "in:<id>" = recebo a tela dela. Assim, quem transmite também assiste os
+// outros transmissores sem as ofertas se chocarem.
+let peers = new Map();        // "out:<id>" | "in:<id>" -> RTCPeerConnection
+let pendingIce = new Map();   // mesma chave -> [candidate,...] antes do remoteDescription
+let tiles = new Map();        // broadcasterId -> { tile, video, nome }
 
 els.nome.value = localStorage.getItem('hypescast-nome') || '';
 const roomFromUrl = new URLSearchParams(location.search).get('room');
@@ -59,8 +64,8 @@ function myName() {
   localStorage.setItem('hypescast-nome', nome);
   return nome;
 }
-function broadcaster() {
-  return [...participants.values()].find((p) => p.broadcasting) || null;
+function broadcasters() {
+  return [...participants.values()].filter((p) => p.broadcasting);
 }
 function escapeHtml(s) {
   return s.replace(/[&<>"']/g, (c) => ({
@@ -115,9 +120,13 @@ function handleMessage(msg) {
       const wasReconnect = roomCode === msg.code && selfId !== null;
       selfId = msg.selfId;
       roomCode = msg.code;
+      if (msg.maxBroadcasters) maxBroadcasters = msg.maxBroadcasters;
       participants = new Map(msg.participants.map((p) => [p.id, p]));
       showRoom();
       renderParticipants();
+      for (const p of participants.values()) {
+        if (p.broadcasting && p.id !== selfId) ensureTile(p.id, p.name);
+      }
       updateStage();
       if (!wasReconnect) systemMsg(`Você entrou na sala ${msg.code}.`);
       // Se eu estava transmitindo e a conexão caiu, retomo o palco.
@@ -142,7 +151,9 @@ function handleMessage(msg) {
     case 'participant-left': {
       const p = participants.get(msg.id);
       participants.delete(msg.id);
-      closePeer(msg.id);
+      closePeer('out:' + msg.id);
+      closePeer('in:' + msg.id);
+      removeTile(msg.id);
       renderParticipants();
       if (p) systemMsg(`${p.name} saiu.`);
       updateStage();
@@ -152,8 +163,14 @@ function handleMessage(msg) {
       const p = participants.get(msg.id);
       if (p) p.broadcasting = msg.broadcasting;
       renderParticipants();
+      if (msg.broadcasting && msg.id !== selfId) {
+        ensureTile(msg.id, p ? p.name : 'Convidado');
+      }
+      if (!msg.broadcasting && msg.id !== selfId) {
+        closePeer('in:' + msg.id);
+        removeTile(msg.id);
+      }
       updateStage();
-      if (!msg.broadcasting && msg.id !== selfId) clearRemoteVideo();
       break;
     }
     case 'signal':
@@ -164,7 +181,7 @@ function handleMessage(msg) {
       break;
     case 'error':
       showError(roomCode ? els.salaErro : els.lobbyErro, msg.message);
-      // Se o servidor recusou meu palco (outra pessoa transmitindo), paro local.
+      // Se o servidor recusou meu palco (4 já transmitindo), paro local.
       if (localStream && /transmitindo/.test(msg.message)) stopBroadcast(false);
       break;
   }
@@ -185,26 +202,60 @@ function renderParticipants() {
       ${p.broadcasting ? '<span class="tag">📺 TRANSMITINDO</span>' : ''}</li>`).join('');
 }
 function updateStage() {
-  const b = broadcaster();
+  const lista = broadcasters();
   const iAmBroadcasting = !!localStream;
+  const cheio = !iAmBroadcasting && lista.length >= maxBroadcasters;
   els.btnTransmitir.hidden = iAmBroadcasting;
   els.btnParar.hidden = !iAmBroadcasting;
-  els.btnTransmitir.disabled = !!b && b.id !== selfId;
-  els.btnTransmitir.textContent = els.btnTransmitir.disabled
-    ? `📺 ${b.name} está transmitindo`
+  els.btnTransmitir.disabled = cheio;
+  els.btnTransmitir.textContent = cheio
+    ? `📺 Palco cheio (${lista.length}/${maxBroadcasters} transmitindo)`
     : '📺 Transmitir tela';
-  if (b) {
-    els.aoVivo.hidden = false;
-    els.aoVivoQuem.textContent = '· ' + b.name;
-    if (!iAmBroadcasting && els.video.hidden) {
-      els.palcoMsg.innerHTML = `Conectando na transmissão de <strong>${escapeHtml(b.name)}</strong>…`;
-    }
-  } else {
-    els.aoVivo.hidden = true;
-    if (!iAmBroadcasting) {
-      els.palcoMsg.innerHTML = 'Palco livre. Alguém precisa apertar <strong>Transmitir tela</strong>.';
-    }
+  els.palcoVazio.hidden = tiles.size > 0;
+  if (tiles.size === 0) {
+    els.palcoMsg.innerHTML = 'Palco livre. Alguém precisa apertar <strong>Transmitir tela</strong>.';
   }
+}
+function ensureTile(id, nome) {
+  let t = tiles.get(id);
+  if (!t) {
+    const tile = document.createElement('div');
+    tile.className = 'tile';
+    const video = document.createElement('video');
+    video.autoplay = true;
+    video.playsInline = true;
+    video.controls = true;
+    const aoVivo = document.createElement('div');
+    aoVivo.className = 'tile-ao-vivo';
+    aoVivo.textContent = '● AO VIVO';
+    const rotulo = document.createElement('div');
+    rotulo.className = 'tile-nome';
+    const cheia = document.createElement('button');
+    cheia.className = 'tile-cheia';
+    cheia.type = 'button';
+    cheia.title = 'Tela cheia';
+    cheia.textContent = '⛶';
+    cheia.addEventListener('click', () => {
+      if (tile.requestFullscreen) tile.requestFullscreen().catch(() => { /* ok */ });
+    });
+    tile.append(video, aoVivo, rotulo, cheia);
+    els.videos.appendChild(tile);
+    t = { tile, video, rotulo };
+    tiles.set(id, t);
+  }
+  t.rotulo.textContent = nome + (id === selfId ? ' (você)' : '');
+  els.videos.dataset.count = String(tiles.size);
+  els.palcoVazio.hidden = tiles.size > 0;
+  return t;
+}
+function removeTile(id) {
+  const t = tiles.get(id);
+  if (!t) return;
+  t.video.srcObject = null;
+  t.tile.remove();
+  tiles.delete(id);
+  els.videos.dataset.count = String(tiles.size);
+  els.palcoVazio.hidden = tiles.size > 0;
 }
 function systemMsg(texto) {
   const div = document.createElement('div');
@@ -232,28 +283,31 @@ async function copyText(texto, btn) {
 }
 
 // ------------------------------------------------------------- webrtc
-function newPeer(remoteId) {
-  closePeer(remoteId);
+function newPeer(chave) {
+  closePeer(chave);
+  const [dir, remoteId] = [chave.slice(0, chave.indexOf(':')), chave.slice(chave.indexOf(':') + 1)];
   const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
-  peers.set(remoteId, pc);
+  peers.set(chave, pc);
   pc.onicecandidate = (ev) => {
     if (ev.candidate) {
-      send({ type: 'signal', to: remoteId, data: { kind: 'ice', candidate: ev.candidate } });
+      // dir diz ao outro lado em qual conexão aplicar: quem recebe um ICE
+      // "out" aplica na conexão "in" dele, e vice-versa.
+      send({ type: 'signal', to: remoteId, data: { kind: 'ice', dir, candidate: ev.candidate } });
     }
   };
   pc.onconnectionstatechange = () => {
-    if (['failed', 'closed'].includes(pc.connectionState)) closePeer(remoteId);
+    if (['failed', 'closed'].includes(pc.connectionState)) closePeer(chave);
   };
   return pc;
 }
-function closePeer(remoteId) {
-  const pc = peers.get(remoteId);
-  if (pc) { try { pc.close(); } catch { /* ok */ } peers.delete(remoteId); }
-  pendingIce.delete(remoteId);
+function closePeer(chave) {
+  const pc = peers.get(chave);
+  if (pc) { try { pc.close(); } catch { /* ok */ } peers.delete(chave); }
+  pendingIce.delete(chave);
 }
-async function flushIce(remoteId, pc) {
-  const fila = pendingIce.get(remoteId) || [];
-  pendingIce.delete(remoteId);
+async function flushIce(chave, pc) {
+  const fila = pendingIce.get(chave) || [];
+  pendingIce.delete(chave);
   for (const c of fila) {
     try { await pc.addIceCandidate(c); } catch { /* candidato velho */ }
   }
@@ -262,7 +316,7 @@ async function flushIce(remoteId, pc) {
 // Lado de quem transmite: uma conexão para cada espectador.
 async function createPeerForViewer(viewerId) {
   if (!localStream) return;
-  const pc = newPeer(viewerId);
+  const pc = newPeer('out:' + viewerId);
   for (const track of localStream.getTracks()) pc.addTrack(track, localStream);
   // Prioriza fluidez: mantém a resolução, deixa o bitrate respirar.
   const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
@@ -280,37 +334,45 @@ async function createPeerForViewer(viewerId) {
 async function handleSignal(fromId, data) {
   if (!data) return;
   if (data.kind === 'offer') {
-    // Sou espectador: recebo a tela de quem transmite.
-    const pc = newPeer(fromId);
+    // Recebo a tela de quem transmite (mesmo que eu também esteja transmitindo).
+    const chave = 'in:' + fromId;
+    const pc = newPeer(chave);
     pc.ontrack = (ev) => {
-      els.video.srcObject = ev.streams[0];
-      els.video.hidden = false;
-      els.palcoVazio.hidden = true;
-      els.video.play().catch(() => { /* autoplay com som pode pedir clique */ });
+      const p = participants.get(fromId);
+      const t = ensureTile(fromId, p ? p.name : 'Convidado');
+      t.video.srcObject = ev.streams[0];
+      t.video.play().catch(() => { /* autoplay com som pode pedir clique */ });
+      updateStage();
     };
     await pc.setRemoteDescription(data.sdp);
-    await flushIce(fromId, pc);
+    await flushIce(chave, pc);
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
     send({ type: 'signal', to: fromId, data: { kind: 'answer', sdp: pc.localDescription } });
   } else if (data.kind === 'answer') {
-    const pc = peers.get(fromId);
-    if (pc) { await pc.setRemoteDescription(data.sdp); await flushIce(fromId, pc); }
+    const chave = 'out:' + fromId;
+    const pc = peers.get(chave);
+    if (pc) { await pc.setRemoteDescription(data.sdp); await flushIce(chave, pc); }
   } else if (data.kind === 'ice') {
-    const pc = peers.get(fromId);
+    // ICE "out" do remetente cai na minha conexão "in"; "in" cai na "out".
+    const chave = (data.dir === 'out' ? 'in:' : 'out:') + fromId;
+    const pc = peers.get(chave);
     if (pc && pc.remoteDescription) {
       try { await pc.addIceCandidate(data.candidate); } catch { /* ok */ }
     } else {
-      if (!pendingIce.has(fromId)) pendingIce.set(fromId, []);
-      pendingIce.get(fromId).push(data.candidate);
+      if (!pendingIce.has(chave)) pendingIce.set(chave, []);
+      pendingIce.get(chave).push(data.candidate);
     }
   }
 }
 
-function clearRemoteVideo() {
-  els.video.srcObject = null;
-  els.video.hidden = true;
-  els.palcoVazio.hidden = false;
+function clearRemoteVideos() {
+  for (const chave of [...peers.keys()]) {
+    if (chave.startsWith('in:')) closePeer(chave);
+  }
+  for (const id of [...tiles.keys()]) {
+    if (id !== selfId) removeTile(id);
+  }
   updateStage();
 }
 
@@ -336,10 +398,10 @@ async function startBroadcast() {
   if (me) me.broadcasting = true;
   send({ type: 'set-broadcasting', broadcasting: true });
 
-  els.video.srcObject = localStream;
-  els.video.muted = true; // não ouvir o próprio som
-  els.video.hidden = false;
-  els.palcoVazio.hidden = true;
+  const meuTile = ensureTile(selfId, myName());
+  meuTile.video.srcObject = localStream;
+  meuTile.video.muted = true; // não ouvir o próprio som
+  meuTile.video.play().catch(() => { /* ok */ });
   renderParticipants();
   updateStage();
 
@@ -353,12 +415,14 @@ function stopBroadcast(notifyServer) {
     for (const track of localStream.getTracks()) track.stop();
     localStream = null;
   }
-  for (const id of [...peers.keys()]) closePeer(id);
+  // Fecha só minhas conexões de envio; continuo assistindo os outros.
+  for (const chave of [...peers.keys()]) {
+    if (chave.startsWith('out:')) closePeer(chave);
+  }
   const me = participants.get(selfId);
   if (me) me.broadcasting = false;
   if (notifyServer) send({ type: 'set-broadcasting', broadcasting: false });
-  els.video.muted = false;
-  clearRemoteVideo();
+  removeTile(selfId);
   renderParticipants();
   updateStage();
 }
@@ -382,14 +446,13 @@ els.codigo.addEventListener('keydown', (ev) => {
 els.btnTransmitir.addEventListener('click', startBroadcast);
 els.btnParar.addEventListener('click', () => stopBroadcast(true));
 $('btn-tela-cheia').addEventListener('click', () => {
-  const alvo = els.video.hidden ? els.palco : els.video;
-  if (alvo.requestFullscreen) alvo.requestFullscreen().catch(() => { /* ok */ });
+  if (els.palco.requestFullscreen) els.palco.requestFullscreen().catch(() => { /* ok */ });
 });
 $('btn-reconectar').addEventListener('click', () => {
   systemMsg('Reconectando…');
-  // Espectador: fecha a conexão de vídeo; ao voltar pra sala, o transmissor
-  // me vê como novo participante e me manda uma oferta nova.
-  if (!localStream) { for (const id of [...peers.keys()]) closePeer(id); clearRemoteVideo(); }
+  // Fecha as conexões de vídeo que recebo; ao voltar pra sala, cada
+  // transmissor me vê como novo participante e me manda uma oferta nova.
+  clearRemoteVideos();
   reconnectNow();
 });
 $('btn-copiar-codigo').addEventListener('click', (ev) => copyText(roomCode, ev.target));
@@ -397,6 +460,7 @@ $('btn-copiar-link').addEventListener('click', (ev) =>
   copyText(`${location.origin}${location.pathname}?room=${roomCode}`, ev.target));
 $('btn-sair').addEventListener('click', () => {
   stopBroadcast(true);
+  clearRemoteVideos();
   send({ type: 'leave' });
   roomCode = null;
   selfId = null;
