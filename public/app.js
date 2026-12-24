@@ -552,15 +552,38 @@ async function createPeerForViewer(viewerId) {
   if (!localStream) return;
   const pc = newPeer('out:' + viewerId);
   for (const track of localStream.getTracks()) pc.addTrack(track, localStream);
-  // Qualidade máxima em primeiro lugar (aprovado pelo Matheus, pode usar
-  // mais internet): 20 Mbps por espectador e nunca sacrificar a resolução.
+  // Perfil inteligente pra jogo rápido (CS travava e ficava ruim): o teto
+  // antigo de 20 Mbps por espectador estourava o upload de quem transmite,
+  // congestionava a conexão e o WebRTC derrubava a qualidade. 10 Mbps por
+  // espectador ainda é alto pra 1080p e cabe em muito mais conexões.
+  // Fluidez em primeiro lugar (fps liso entre ~30 e 100, conforme o
+  // monitor/captura de quem transmite): maxFramerate 100 e
+  // 'maintain-framerate' — se a rede apertar, baixa a resolução antes de
+  // derrubar o fps, pra imagem continuar lisa em vez de travar.
   const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
   if (sender) {
     const params = sender.getParameters();
-    params.encodings = [{ maxBitrate: 20_000_000, maxFramerate: 60 }];
-    params.degradationPreference = 'maintain-resolution';
+    params.encodings = [{ maxBitrate: 10_000_000, maxFramerate: 100 }];
+    params.degradationPreference = 'maintain-framerate';
     sender.setParameters(params).catch(() => { /* navegador não aceitou */ });
   }
+  // Prefere H.264: na maioria dos PCs ele codifica por hardware (placa de
+  // vídeo), gastando bem menos CPU que VP8/VP9 enquanto o jogo roda — menos
+  // travamento pra quem transmite e pra quem assiste. Sem suporte, segue
+  // com o codec padrão do navegador, sem erro.
+  try {
+    const transceiver = pc.getTransceivers().find(
+      (t) => t.sender && t.sender.track && t.sender.track.kind === 'video');
+    if (transceiver && typeof transceiver.setCodecPreferences === 'function' &&
+        window.RTCRtpSender && typeof RTCRtpSender.getCapabilities === 'function') {
+      const codecs = (RTCRtpSender.getCapabilities('video') || {}).codecs || [];
+      const h264 = codecs.filter((c) => /h264/i.test(c.mimeType));
+      if (h264.length) {
+        const resto = codecs.filter((c) => !/h264/i.test(c.mimeType));
+        transceiver.setCodecPreferences([...h264, ...resto]);
+      }
+    }
+  } catch { /* navegador não aceitou, segue com o padrão */ }
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
   send({ type: 'signal', to: viewerId, data: { kind: 'offer', sdp: pc.localDescription } });
@@ -626,15 +649,25 @@ function clearRemoteVideos() {
 // aba/janela onde o navegador suporta. No app desktop, o Electron já
 // entrega a tela principal direto.
 async function captureBroadcastStream(telaInteira) {
+  // Teto de captura 1920x1080: monitor 2K/4K sem teto gera imagem gigante
+  // que não cabe no upload e vira travamento/qualidade ruim. 1080p nítido
+  // é o ponto certo pra jogo. FPS liso: ideal 60, teto 100 — quem tem
+  // monitor de 100Hz+ transmite mais fluido; o navegador pode limitar a
+  // captura a 60 em alguns casos. (A gravação de tela não tem esse teto.)
+  const videoBase = {
+    width: { ideal: 1920, max: 1920 },
+    height: { ideal: 1080, max: 1080 },
+    frameRate: { ideal: 60, max: 100 },
+  };
   if (!telaInteira) {
     return navigator.mediaDevices.getDisplayMedia({
-      video: { frameRate: { ideal: 60, max: 60 } },
+      video: videoBase,
       audio: true, // som do jogo/aba, se a pessoa marcar "Compartilhar áudio"
     });
   }
   try {
     return await navigator.mediaDevices.getDisplayMedia({
-      video: { displaySurface: 'monitor', frameRate: { ideal: 60, max: 60 } },
+      video: { displaySurface: 'monitor', ...videoBase },
       audio: true,
       monitorTypeSurfaces: 'include',
       surfaceSwitching: 'exclude',
@@ -644,7 +677,7 @@ async function captureBroadcastStream(telaInteira) {
     if (err && (err.name === 'NotAllowedError' || err.name === 'AbortError')) throw err;
     // Navegador que rejeita as opções extras: tenta só com o monitor.
     return navigator.mediaDevices.getDisplayMedia({
-      video: { displaySurface: 'monitor', frameRate: { ideal: 60, max: 60 } },
+      video: { displaySurface: 'monitor', ...videoBase },
       audio: true,
     });
   }
@@ -665,11 +698,12 @@ async function startBroadcast(telaInteira) {
     updateStage(); // cancelou a janela de escolha: volta os botões
     return;
   }
-  // Qualidade máxima: avisa o codificador que é conteúdo com detalhe
-  // (texto/jogo), para ele preservar nitidez em vez de suavizar.
+  // Avisa o codificador que é conteúdo em movimento (jogo rápido): ele
+  // prioriza fluidez em vez de tratar como texto parado ('detail'), que
+  // segurava quadros e travava a transmissão do CS.
   try {
     const videoTrack = localStream.getVideoTracks()[0];
-    if (videoTrack && 'contentHint' in videoTrack) videoTrack.contentHint = 'detail';
+    if (videoTrack && 'contentHint' in videoTrack) videoTrack.contentHint = 'motion';
   } catch { /* navegador não aceitou, segue sem */ }
   // Se a pessoa parar pelo botão do próprio navegador, encerra aqui também.
   localStream.getVideoTracks()[0].addEventListener('ended', () => stopBroadcast(true));
