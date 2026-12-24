@@ -28,6 +28,8 @@ const els = {
   btnGravar: $('btn-gravar'),
   participantes: $('participantes'), qtd: $('qtd'),
   chat: $('chat'), chatInput: $('chat-input'),
+  loading: $('loading'), loadingVideo: $('loading-video'),
+  esperandoVideo: $('esperando-video'), chamaFallback: $('chama-fallback'),
 };
 
 let ws = null;
@@ -53,6 +55,61 @@ let maxBroadcasters = 4;      // limite de transmissores simultâneos (vem do se
 let peers = new Map();        // "out:<id>" | "in:<id>" -> RTCPeerConnection
 let pendingIce = new Map();   // mesma chave -> [candidate,...] antes do remoteDescription
 let tiles = new Map();        // broadcasterId -> { tile, video, nome }
+
+// ------------------------------------------------------------- loading
+// Tela de abertura com o vídeo aprovado. Sai com fade quando o app conecta,
+// respeitando um tempo mínimo pra animação aparecer e um teto máximo pra
+// nunca travar ninguém (mesmo se a conexão demorar ou falhar). Clique/toque
+// pula; se o vídeo falhar, o app abre normal.
+const LOADING_MIN_MS = 2000;
+const LOADING_MAX_MS = 4000;
+const loadingStartedAt = Date.now();
+let loadingDismissed = false;
+let loadingReady = false;
+
+function dismissLoading() {
+  if (loadingDismissed || !els.loading) return;
+  loadingDismissed = true;
+  els.loading.classList.add('saindo');
+  setTimeout(() => {
+    if (els.loadingVideo) {
+      try { els.loadingVideo.pause(); } catch { /* ok */ }
+      els.loadingVideo.removeAttribute('src');
+      els.loadingVideo.load();
+    }
+    els.loading.remove();
+  }, 650);
+}
+function loadingAppReady() {
+  if (loadingReady) return;
+  loadingReady = true;
+  const restante = LOADING_MIN_MS - (Date.now() - loadingStartedAt);
+  setTimeout(dismissLoading, Math.max(0, restante));
+}
+if (els.loading) {
+  els.loading.addEventListener('click', dismissLoading);
+  setTimeout(dismissLoading, LOADING_MAX_MS);
+  if (els.loadingVideo) {
+    els.loadingVideo.addEventListener('error', dismissLoading);
+    const tocando = els.loadingVideo.play();
+    if (tocando && tocando.catch) tocando.catch(dismissLoading);
+  } else {
+    dismissLoading();
+  }
+}
+
+// Gota viva do palco livre: se o vídeo falhar, volta pro foguinho/gotinha.
+function esperandoFallback() {
+  if (els.esperandoVideo) els.esperandoVideo.hidden = true;
+  if (els.chamaFallback) els.chamaFallback.hidden = false;
+}
+if (els.esperandoVideo) {
+  els.esperandoVideo.addEventListener('error', esperandoFallback);
+  const tocando = els.esperandoVideo.play();
+  if (tocando && tocando.catch) tocando.catch(esperandoFallback);
+} else {
+  esperandoFallback();
+}
 
 els.nome.value = localStorage.getItem('hypescast-nome') || '';
 const roomFromUrl = new URLSearchParams(location.search).get('room');
@@ -91,6 +148,7 @@ function connect() {
     wsReady = true;
     reconnectDelay = 1000;
     setStatus('conectado', 'ok');
+    loadingAppReady();
     // Reconexão automática: volta para a mesma sala sem o usuário fazer nada.
     if (roomCode) send({ type: 'join-room', code: roomCode, name: myName() });
   };
@@ -223,6 +281,14 @@ function updateStage() {
     : '📺 Transmitir tela';
   els.btnTransmitirInteira.textContent = 'Transmitir tela inteira';
   els.palcoVazio.hidden = tiles.size > 0;
+  if (els.esperandoVideo && !els.esperandoVideo.hidden) {
+    if (tiles.size === 0) {
+      const tocando = els.esperandoVideo.play();
+      if (tocando && tocando.catch) tocando.catch(() => {});
+    } else {
+      els.esperandoVideo.pause();
+    }
+  }
   if (tiles.size === 0) {
     els.palcoMsg.innerHTML = 'Palco livre. Alguém precisa apertar <strong>Transmitir tela</strong>.';
   }

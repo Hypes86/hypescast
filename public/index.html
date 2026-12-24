@@ -9,6 +9,9 @@
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+<div id="loading" class="loading" role="status" aria-label="Carregando o HypesCast" title="Clique para pular">
+  <video id="loading-video" src="loading.mp4" autoplay muted loop playsinline preload="auto"></video>
+</div>
 <div class="bg"><img class="bg-slide ativa" src="fundo-a.webp" alt=""><img class="bg-slide" src="fundo-b.webp" alt=""><img class="bg-slide" src="fundo-c.webp" alt=""><img class="bg-slide" src="fundo-d.webp" alt=""><div class="bg-veu"></div></div>
 <header class="topo">
   <div class="logo"><img src="logo-app.png" alt="Logo HypesCast" width="72" height="72"></div>
@@ -55,7 +58,8 @@
         <div id="palco" class="palco">
           <div id="videos" class="videos" data-count="0"></div>
           <div id="palco-vazio" class="palco-vazio">
-            <div class="chama">🔥💧</div>
+            <video id="esperando-video" class="esperando-video" src="esperando.mp4" autoplay muted loop playsinline preload="auto" aria-hidden="true"></video>
+            <div id="chama-fallback" class="chama" hidden>🔥💧</div>
             <p id="palco-msg">Palco livre. Alguém precisa apertar <strong>Transmitir tela</strong>.</p>
           </div>
         </div>

@@ -93,6 +93,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .tile:fullscreen{aspect-ratio:auto}
 .palco-vazio{text-align:center;color:var(--muted);padding:20px}
 .palco-vazio .chama{font-size:52px;margin-bottom:8px}
+.esperando-video{width:200px;max-width:60vw;height:auto;display:block;margin:0 auto 10px;background:#04081a;border-radius:24px}
 .controles{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
 .controles .primario{width:auto;margin-top:0;flex:1 1 180px;min-width:170px}
 .transmitir-inteira{background:linear-gradient(90deg,var(--agua2),var(--agua))}
@@ -115,6 +116,13 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .logo img{border-radius:16px;object-fit:cover}
 .nome-logo{height:54px;width:auto;display:block}
 .logo img{border-radius:0}
+
+.loading{
+  position:fixed;inset:0;z-index:100;background:#04081a;cursor:pointer;
+  opacity:1;transition:opacity .6s ease;
+}
+.loading video{width:100%;height:100%;object-fit:contain;background:#04081a;display:block}
+.loading.saindo{opacity:0;pointer-events:none}
 
 .bg{position:fixed;inset:0;z-index:-1;overflow:hidden;background:#050d1f}
 .bg-slide{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity 1.2s ease}
