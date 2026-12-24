@@ -115,12 +115,12 @@ if (els.esperandoVideo) {
 
 els.nome.value = localStorage.getItem('hypescast-nome') || '';
 const roomFromUrl = new URLSearchParams(location.search).get('room');
-if (roomFromUrl) els.codigo.value = roomFromUrl.toUpperCase().slice(0, 6);
+if (roomFromUrl) els.codigo.value = roomFromUrl.trim().toUpperCase().slice(0, 10);
 else {
   // Última sala em que ele esteve: campo já preenchido, é só clicar Entrar.
   try {
     const ultimo = localStorage.getItem('hypescast-ultimo-codigo');
-    if (ultimo) els.codigo.value = ultimo.toUpperCase().slice(0, 6);
+    if (ultimo) els.codigo.value = ultimo.trim().toUpperCase().slice(0, 10);
   } catch { /* localStorage indisponível: segue normal */ }
 }
 
@@ -132,7 +132,7 @@ try {
   sessionStorage.removeItem('hypescast-reentrar');
   if (salvo && salvo.codigo) {
     if (salvo.nome) els.nome.value = salvo.nome;
-    roomCode = String(salvo.codigo).toUpperCase().slice(0, 6);
+    roomCode = String(salvo.codigo).trim().toUpperCase().slice(0, 10);
     els.codigo.value = roomCode;
     reentrarPendente = true;
   }
@@ -890,7 +890,7 @@ $('btn-criar').addEventListener('click', () => {
 $('btn-entrar').addEventListener('click', () => {
   showError(els.lobbyErro, '');
   const code = els.codigo.value.trim().toUpperCase();
-  if (code.length !== 6) return showError(els.lobbyErro, 'O código tem 6 caracteres.');
+  if (!/^[A-Z0-9]{4,10}$/.test(code)) return showError(els.lobbyErro, 'O código tem de 4 a 10 letras ou números.');
   if (!wsReady) return showError(els.lobbyErro, 'Ainda conectando ao servidor… tenta de novo em 1 segundo.');
   send({ type: 'join-room', code, name: myName() });
 });
