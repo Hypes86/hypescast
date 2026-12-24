@@ -116,6 +116,13 @@ if (els.esperandoVideo) {
 els.nome.value = localStorage.getItem('hypescast-nome') || '';
 const roomFromUrl = new URLSearchParams(location.search).get('room');
 if (roomFromUrl) els.codigo.value = roomFromUrl.toUpperCase().slice(0, 6);
+else {
+  // Última sala em que ele esteve: campo já preenchido, é só clicar Entrar.
+  try {
+    const ultimo = localStorage.getItem('hypescast-ultimo-codigo');
+    if (ultimo) els.codigo.value = ultimo.toUpperCase().slice(0, 6);
+  } catch { /* localStorage indisponível: segue normal */ }
+}
 
 // Voltou de um clique em "Atualizar": reentra sozinho na mesma sala, com o
 // mesmo nome. Transmissão NÃO volta sozinha — apertar Transmitir de novo.
@@ -275,6 +282,7 @@ function handleMessage(msg) {
       const wasReconnect = roomCode === msg.code && selfId !== null;
       selfId = msg.selfId;
       roomCode = msg.code;
+      try { localStorage.setItem('hypescast-ultimo-codigo', msg.code); } catch { /* ok */ }
       if (msg.maxBroadcasters) maxBroadcasters = msg.maxBroadcasters;
       participants = new Map(msg.participants.map((p) => [p.id, p]));
       showRoom();
@@ -352,8 +360,9 @@ function handleMessage(msg) {
       if (reentrarPendente && !selfId) {
         // Sala sumiu enquanto atualizava: volta pro lobby com o aviso.
         reentrarPendente = false;
+        if (roomCode) els.codigo.value = roomCode;
         roomCode = null;
-        showError(els.lobbyErro, 'A sala não existe mais. Cria outra ou confere o código.');
+        showError(els.lobbyErro, 'Não consegui voltar pra sala. Clica em Entrar pra tentar de novo.');
         break;
       }
       showError(roomCode ? els.salaErro : els.lobbyErro, msg.message);
@@ -918,6 +927,7 @@ $('btn-sair').addEventListener('click', () => {
   stopBroadcast(true);
   clearRemoteVideos();
   send({ type: 'leave' });
+  if (roomCode) els.codigo.value = roomCode; // volta fácil: só clicar Entrar
   roomCode = null;
   selfId = null;
   participants.clear();
