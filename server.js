@@ -52,6 +52,34 @@ function appVersion() {
 
 const httpServer = http.createServer((req, res) => {
   const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+  if (urlPath === '/ice-servers') {
+    // Lista de servidores ICE pro WebRTC. TURN (pra rede fechada/CGNAT,
+    // onde só STUN não conecta e a tela fica em loading infinito) entra
+    // por variável de ambiente, sem mexer no código:
+    //   HYPESCAST_TURN_URLS=turn:host:3478,turns:host:5349
+    //   HYPESCAST_TURN_USERNAME=...  HYPESCAST_TURN_CREDENTIAL=...
+    // Credencial TURN aparece pro cliente (é assim que TURN funciona);
+    // prefira provedor com credencial temporária ou limite de uso.
+    const iceServers = [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:stun.cloudflare.com:3478' },
+    ];
+    const turnUrls = String(process.env.HYPESCAST_TURN_URLS || '')
+      .split(',').map((u) => u.trim()).filter(Boolean);
+    if (turnUrls.length) {
+      iceServers.push({
+        urls: turnUrls,
+        username: process.env.HYPESCAST_TURN_USERNAME || '',
+        credential: process.env.HYPESCAST_TURN_CREDENTIAL || '',
+      });
+    }
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    return res.end(JSON.stringify({ iceServers }));
+  }
   if (urlPath === '/versao') {
     res.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',
