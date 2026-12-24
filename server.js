@@ -129,14 +129,18 @@ function leaveRoom(state) {
   state.code = null;
 }
 
-function joinRoom(ws, state, code, rawName) {
+function joinRoom(ws, state, rawCode, rawName) {
+  // Código personalizado: 4 a 10 letras/números (ex.: IDM86). Normaliza
+  // pra maiúsculas e ignora espaços nas pontas. "Criar sala" segue
+  // gerando código aleatório de 6.
+  const code = String(rawCode || '').trim().toUpperCase();
   let room = rooms.get(code);
   if (!room) {
     // Código válido de sala que não existe mais (apagada após a graça ou
     // servidor reiniciou): recria a sala com o MESMO código, pra sempre
     // dar pra voltar pelo código/link antigo. Código malformado = erro.
-    if (!/^[A-Z0-9]{6}$/.test(code)) {
-      return send(ws, { type: 'error', message: 'Sala não encontrada. Confira o código.' });
+    if (!/^[A-Z0-9]{4,10}$/.test(code)) {
+      return send(ws, { type: 'error', message: 'Código inválido: use de 4 a 10 letras ou números.' });
     }
     room = new Map();
     rooms.set(code, room);
