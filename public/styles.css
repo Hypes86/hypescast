@@ -93,7 +93,20 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .tile:fullscreen{aspect-ratio:auto}
 .palco-vazio{text-align:center;color:var(--muted);padding:20px}
 .palco-vazio .chama{font-size:52px;margin-bottom:8px}
-.esperando-video{width:200px;max-width:60vw;height:auto;display:block;margin:0 auto 10px;background:#04081a;border-radius:24px}
+/* Gota viva livre no palco: pequena, sem caixinha — bordas dissolvem no fundo
+   com máscara em degradê e ela flutua devagar, tipo água-viva. */
+.esperando-video{
+  width:77px;max-width:40vw;height:auto;display:block;margin:0 auto 6px;
+  /* máscara larga: dissolve só as bordas do quadro, sem comer a ponta da gota */
+  -webkit-mask-image:radial-gradient(ellipse 120% 115% at 50% 50%,#000 82%,transparent 100%);
+  mask-image:radial-gradient(ellipse 120% 115% at 50% 50%,#000 82%,transparent 100%);
+  animation:gota-flutua 4.6s ease-in-out infinite alternate;
+}
+@keyframes gota-flutua{
+  from{transform:translateY(-4px) scale(1)}
+  to{transform:translateY(5px) scale(1.035)}
+}
+@media (prefers-reduced-motion:reduce){.esperando-video{animation:none}}
 .controles{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
 .controles .primario{width:auto;margin-top:0;flex:1 1 180px;min-width:170px}
 .transmitir-inteira{background:linear-gradient(90deg,var(--agua2),var(--agua))}
