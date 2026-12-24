@@ -28,6 +28,7 @@ const els = {
   btnGravar: $('btn-gravar'),
   participantes: $('participantes'), qtd: $('qtd'),
   chat: $('chat'), chatInput: $('chat-input'),
+  btnAtualizar: $('btn-atualizar'),
   loading: $('loading'), loadingVideo: $('loading-video'),
   esperandoVideo: $('esperando-video'), chamaFallback: $('chama-fallback'),
 };
@@ -115,6 +116,20 @@ els.nome.value = localStorage.getItem('hypescast-nome') || '';
 const roomFromUrl = new URLSearchParams(location.search).get('room');
 if (roomFromUrl) els.codigo.value = roomFromUrl.toUpperCase().slice(0, 6);
 
+// Voltou de um clique em "Atualizar": reentra sozinho na mesma sala, com o
+// mesmo nome. Transmissão NÃO volta sozinha — apertar Transmitir de novo.
+let reentrarPendente = false;
+try {
+  const salvo = JSON.parse(sessionStorage.getItem('hypescast-reentrar') || 'null');
+  sessionStorage.removeItem('hypescast-reentrar');
+  if (salvo && salvo.codigo) {
+    if (salvo.nome) els.nome.value = salvo.nome;
+    roomCode = String(salvo.codigo).toUpperCase().slice(0, 6);
+    els.codigo.value = roomCode;
+    reentrarPendente = true;
+  }
+} catch { /* sessionStorage indisponível: segue normal */ }
+
 // ------------------------------------------------------------- utilidades
 function setStatus(texto, classe) {
   els.status.textContent = '● ' + texto;
@@ -183,6 +198,7 @@ function reconnectNow() {
 function handleMessage(msg) {
   switch (msg.type) {
     case 'joined': {
+      reentrarPendente = false;
       const wasReconnect = roomCode === msg.code && selfId !== null;
       selfId = msg.selfId;
       roomCode = msg.code;
@@ -246,6 +262,13 @@ function handleMessage(msg) {
       addChat(msg.name, msg.text, msg.fromId === selfId);
       break;
     case 'error':
+      if (reentrarPendente && !selfId) {
+        // Sala sumiu enquanto atualizava: volta pro lobby com o aviso.
+        reentrarPendente = false;
+        roomCode = null;
+        showError(els.lobbyErro, 'A sala não existe mais. Cria outra ou confere o código.');
+        break;
+      }
       showError(roomCode ? els.salaErro : els.lobbyErro, msg.message);
       // Se o servidor recusou meu palco (4 já transmitindo), paro local.
       if (localStream && /transmitindo/.test(msg.message)) stopBroadcast(false);
@@ -729,6 +752,40 @@ $('chat-form').addEventListener('submit', (ev) => {
   send({ type: 'chat', text: texto });
   els.chatInput.value = '';
 });
+
+// ------------------------------------------------------------- atualizar
+// Botão "Atualizar" pequeno com fogo pulsando: só aparece quando há atualização.
+// Recarrega o app sem fechar, voltando pra mesma sala.
+// A cada 60s confere /versao; se saiu versão nova, o botão aparece.
+let versaoCarregada = null;
+async function conferirVersao() {
+  try {
+    const r = await fetch('/versao', { cache: 'no-store' });
+    if (!r.ok) return;
+    const { versao } = await r.json();
+    if (!versao) return;
+    if (versaoCarregada === null) { versaoCarregada = versao; return; }
+    if (versao !== versaoCarregada && els.btnAtualizar) {
+      els.btnAtualizar.hidden = false;
+    }
+  } catch { /* sem rede agora: tenta de novo no próximo ciclo */ }
+}
+conferirVersao();
+setInterval(conferirVersao, 60000);
+
+if (els.btnAtualizar) {
+  els.btnAtualizar.addEventListener('click', () => {
+    try {
+      if (roomCode) {
+        sessionStorage.setItem('hypescast-reentrar',
+          JSON.stringify({ nome: myName(), codigo: roomCode }));
+      } else {
+        sessionStorage.removeItem('hypescast-reentrar');
+      }
+    } catch { /* segue pro reload mesmo assim */ }
+    location.reload();
+  });
+}
 
 // Mantém a conexão viva em proxies que derrubam WebSocket ocioso.
 setInterval(() => send({ type: 'ping' }), 25000);
