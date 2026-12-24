@@ -23,7 +23,9 @@ const els = {
   salaCodigo: $('sala-codigo'), salaErro: $('sala-erro'),
   videos: $('videos'), palco: $('palco'), palcoVazio: $('palco-vazio'),
   palcoMsg: $('palco-msg'),
-  btnTransmitir: $('btn-transmitir'), btnParar: $('btn-parar'),
+  btnTransmitir: $('btn-transmitir'), btnTransmitirInteira: $('btn-transmitir-inteira'),
+  btnParar: $('btn-parar'),
+  btnGravar: $('btn-gravar'),
   participantes: $('participantes'), qtd: $('qtd'),
   chat: $('chat'), chatInput: $('chat-input'),
 };
@@ -38,6 +40,12 @@ let selfId = null;
 let roomCode = null;
 let participants = new Map(); // id -> {id,name,broadcasting}
 let localStream = null;       // minha tela, quando eu transmito
+let recordingStream = null;   // captura separada da gravação (não mexe na transmissão)
+let recorder = null;
+let recordingChunks = [];
+let recordingMime = '';
+let recordingStartedAt = 0;
+let recordingTimer = null;
 let maxBroadcasters = 4;      // limite de transmissores simultâneos (vem do servidor)
 // Uma conexão por direção: "out:<id>" = eu envio minha tela para a pessoa;
 // "in:<id>" = recebo a tela dela. Assim, quem transmite também assiste os
@@ -206,11 +214,14 @@ function updateStage() {
   const iAmBroadcasting = !!localStream;
   const cheio = !iAmBroadcasting && lista.length >= maxBroadcasters;
   els.btnTransmitir.hidden = iAmBroadcasting;
+  els.btnTransmitirInteira.hidden = iAmBroadcasting;
   els.btnParar.hidden = !iAmBroadcasting;
   els.btnTransmitir.disabled = cheio;
+  els.btnTransmitirInteira.disabled = cheio;
   els.btnTransmitir.textContent = cheio
     ? `📺 Palco cheio (${lista.length}/${maxBroadcasters} transmitindo)`
     : '📺 Transmitir tela';
+  els.btnTransmitirInteira.textContent = 'Transmitir tela inteira';
   els.palcoVazio.hidden = tiles.size > 0;
   if (tiles.size === 0) {
     els.palcoMsg.innerHTML = 'Palco livre. Alguém precisa apertar <strong>Transmitir tela</strong>.';
@@ -377,19 +388,50 @@ function clearRemoteVideos() {
 }
 
 // ------------------------------------------------------------- transmitir
-async function startBroadcast() {
+// telaInteira=true: pede a tela inteira (monitor), não aba/janela. A API
+// não força 100% — o navegador ainda pode deixar a pessoa trocar no
+// seletor —, mas essas opções empurram o máximo para o monitor e escondem
+// aba/janela onde o navegador suporta. No app desktop, o Electron já
+// entrega a tela principal direto.
+async function captureBroadcastStream(telaInteira) {
+  if (!telaInteira) {
+    return navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: { ideal: 60, max: 60 } },
+      audio: true, // som do jogo/aba, se a pessoa marcar "Compartilhar áudio"
+    });
+  }
+  try {
+    return await navigator.mediaDevices.getDisplayMedia({
+      video: { displaySurface: 'monitor', frameRate: { ideal: 60, max: 60 } },
+      audio: true,
+      monitorTypeSurfaces: 'include',
+      surfaceSwitching: 'exclude',
+      selfBrowserSurface: 'exclude',
+    });
+  } catch (err) {
+    if (err && (err.name === 'NotAllowedError' || err.name === 'AbortError')) throw err;
+    // Navegador que rejeita as opções extras: tenta só com o monitor.
+    return navigator.mediaDevices.getDisplayMedia({
+      video: { displaySurface: 'monitor', frameRate: { ideal: 60, max: 60 } },
+      audio: true,
+    });
+  }
+}
+
+async function startBroadcast(telaInteira) {
+  if (localStream) return;
   showError(els.salaErro, '');
   if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
     showError(els.salaErro, 'Este navegador não captura tela. Transmita pelo Chrome ou Edge no PC.');
     return;
   }
+  els.btnTransmitir.disabled = true;
+  els.btnTransmitirInteira.disabled = true;
   try {
-    localStream = await navigator.mediaDevices.getDisplayMedia({
-      video: { frameRate: { ideal: 60, max: 60 } },
-      audio: true, // som do jogo/aba, se a pessoa marcar "Compartilhar áudio"
-    });
+    localStream = await captureBroadcastStream(!!telaInteira);
   } catch {
-    return; // pessoa cancelou a janela de escolha
+    updateStage(); // cancelou a janela de escolha: volta os botões
+    return;
   }
   // Se a pessoa parar pelo botão do próprio navegador, encerra aqui também.
   localStream.getVideoTracks()[0].addEventListener('ended', () => stopBroadcast(true));
@@ -427,6 +469,137 @@ function stopBroadcast(notifyServer) {
   updateStage();
 }
 
+// ------------------------------------------------------------- gravar tela inteira
+function pickRecordingMime() {
+  const candidatos = [
+    'video/mp4;codecs="avc1.640028,mp4a.40.2"',
+    'video/mp4',
+    'video/webm;codecs=vp9,opus',
+    'video/webm;codecs=vp8,opus',
+    'video/webm',
+  ];
+  for (const mime of candidatos) {
+    try { if (MediaRecorder.isTypeSupported(mime)) return mime; } catch { /* tenta o próximo */ }
+  }
+  return '';
+}
+function formatElapsed(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = String(m).padStart(2, '0');
+  const ss = String(s).padStart(2, '0');
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+function updateRecordingButton() {
+  if (recorder && recorder.state === 'recording') {
+    els.btnGravar.textContent =
+      `● ${formatElapsed(Date.now() - recordingStartedAt)} — Parar e salvar`;
+    els.btnGravar.classList.add('gravando');
+  } else {
+    els.btnGravar.textContent = '● Gravar tela inteira';
+    els.btnGravar.classList.remove('gravando');
+  }
+}
+function recordingFilename(ext) {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return `hypescast-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` +
+    `-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.${ext}`;
+}
+function finishRecording() {
+  clearInterval(recordingTimer);
+  recordingTimer = null;
+  const mime = recordingMime || 'video/webm';
+  const chunks = recordingChunks;
+  recordingChunks = [];
+  recorder = null;
+  if (recordingStream) {
+    for (const track of recordingStream.getTracks()) track.stop();
+    recordingStream = null;
+  }
+  updateRecordingButton();
+  if (!chunks.length) return;
+  const blob = new Blob(chunks, { type: mime });
+  const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+  const nome = recordingFilename(ext);
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = nome;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  systemMsg(`Gravação salva: ${nome}`);
+}
+function stopRecording() {
+  if (recorder && recorder.state !== 'inactive') {
+    recorder.stop(); // onstop salva o arquivo
+  }
+}
+async function startRecording() {
+  showError(els.salaErro, '');
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia ||
+      typeof MediaRecorder === 'undefined') {
+    showError(els.salaErro, 'Este navegador não grava tela. Use o Chrome ou Edge no PC.');
+    return;
+  }
+  els.btnGravar.disabled = true;
+  try {
+    try {
+      recordingStream = await navigator.mediaDevices.getDisplayMedia({
+        video: { displaySurface: 'monitor', frameRate: { ideal: 60, max: 60 } },
+        audio: true, // áudio do sistema, quando o navegador oferece
+      });
+    } catch (err) {
+      if (err && (err.name === 'NotAllowedError' || err.name === 'AbortError')) throw err;
+      // Navegador que não aceita displaySurface: tenta do jeito simples.
+      recordingStream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: { ideal: 60, max: 60 } },
+        audio: true,
+      });
+    }
+  } catch {
+    els.btnGravar.disabled = false;
+    showError(els.salaErro, 'Gravação cancelada.');
+    return;
+  }
+  els.btnGravar.disabled = false;
+
+  recordingMime = pickRecordingMime();
+  recordingChunks = [];
+  try {
+    recorder = new MediaRecorder(recordingStream, {
+      ...(recordingMime ? { mimeType: recordingMime } : {}),
+      videoBitsPerSecond: 8_000_000,
+      audioBitsPerSecond: 128_000,
+    });
+  } catch {
+    try {
+      recorder = new MediaRecorder(recordingStream);
+      recordingMime = recorder.mimeType || '';
+    } catch {
+      for (const track of recordingStream.getTracks()) track.stop();
+      recordingStream = null;
+      showError(els.salaErro, 'Este navegador não grava tela. Use o Chrome ou Edge no PC.');
+      return;
+    }
+  }
+  if (!recordingMime) recordingMime = recorder.mimeType || 'video/webm';
+  recorder.ondataavailable = (ev) => { if (ev.data && ev.data.size) recordingChunks.push(ev.data); };
+  recorder.onstop = finishRecording;
+  // Parou pelo botão do próprio navegador: salva do mesmo jeito.
+  const videoTrack = recordingStream.getVideoTracks()[0];
+  if (videoTrack) videoTrack.addEventListener('ended', stopRecording);
+
+  recordingStartedAt = Date.now();
+  recorder.start(1000);
+  updateRecordingButton();
+  recordingTimer = setInterval(updateRecordingButton, 500);
+}
+
 // ------------------------------------------------------------- eventos
 $('btn-criar').addEventListener('click', () => {
   showError(els.lobbyErro, '');
@@ -443,8 +616,13 @@ $('btn-entrar').addEventListener('click', () => {
 els.codigo.addEventListener('keydown', (ev) => {
   if (ev.key === 'Enter') $('btn-entrar').click();
 });
-els.btnTransmitir.addEventListener('click', startBroadcast);
+els.btnTransmitir.addEventListener('click', () => startBroadcast(false));
+els.btnTransmitirInteira.addEventListener('click', () => startBroadcast(true));
 els.btnParar.addEventListener('click', () => stopBroadcast(true));
+els.btnGravar.addEventListener('click', () => {
+  if (recorder && recorder.state === 'recording') stopRecording();
+  else startRecording();
+});
 $('btn-tela-cheia').addEventListener('click', () => {
   if (els.palco.requestFullscreen) els.palco.requestFullscreen().catch(() => { /* ok */ });
 });
@@ -459,6 +637,7 @@ $('btn-copiar-codigo').addEventListener('click', (ev) => copyText(roomCode, ev.t
 $('btn-copiar-link').addEventListener('click', (ev) =>
   copyText(`${location.origin}${location.pathname}?room=${roomCode}`, ev.target));
 $('btn-sair').addEventListener('click', () => {
+  stopRecording(); // salva a gravação antes de voltar pro lobby
   stopBroadcast(true);
   clearRemoteVideos();
   send({ type: 'leave' });
