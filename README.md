@@ -5,10 +5,10 @@ navegador, sem instalar nada e sem depender de nenhum outro serviço.
 
 - Uma pessoa cria a sala e recebe um **código de 6 caracteres** (ou um link).
 - Quem entra pelo código assiste à transmissão e usa o chat.
-- **1 transmissor + vários espectadores.** O vídeo vai direto do navegador
-  de quem transmite para o de cada espectador (WebRTC). O servidor só
-  apresenta as pessoas e repassa mensagens pequenas — por isso ele é leve
-  e cabe em hospedagem gratuita.
+- **Até 4 transmissores simultâneos + vários espectadores.** O vídeo vai
+  direto do navegador de quem transmite para o de cada espectador (WebRTC).
+  O servidor só apresenta as pessoas e repassa mensagens pequenas — por isso
+  ele é leve e cabe em hospedagem gratuita.
 
 ## Como usar
 

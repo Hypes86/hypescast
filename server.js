@@ -18,6 +18,7 @@ const { WebSocketServer } = require('ws');
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const MAX_PARTICIPANTS_PER_ROOM = 50;
+const MAX_BROADCASTERS_PER_ROOM = 4;
 const MAX_CHAT_LENGTH = 500;
 const MAX_NAME_LENGTH = 30;
 
@@ -104,6 +105,7 @@ function joinRoom(ws, state, code, rawName) {
     type: 'joined',
     code,
     selfId: state.id,
+    maxBroadcasters: MAX_BROADCASTERS_PER_ROOM,
     participants: participantsList(room),
   });
   broadcast(room, {
@@ -145,10 +147,13 @@ wss.on('connection', (ws) => {
         const me = room && room.get(state.id);
         if (!me) break;
         const want = !!msg.broadcasting;
-        if (want) {
-          const other = [...room.entries()].find(([id, p]) => id !== state.id && p.broadcasting);
-          if (other) {
-            send(ws, { type: 'error', message: `${other[1].name} já está transmitindo. Só um transmissor por vez.` });
+        if (want && !me.broadcasting) {
+          const transmitting = [...room.values()].filter((p) => p.broadcasting).length;
+          if (transmitting >= MAX_BROADCASTERS_PER_ROOM) {
+            send(ws, {
+              type: 'error',
+              message: `Já tem ${MAX_BROADCASTERS_PER_ROOM} pessoas transmitindo. Espera uma vaga liberar para transmitir.`,
+            });
             break;
           }
         }
