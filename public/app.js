@@ -9,12 +9,20 @@
  * Para adicionar um servidor TURN depois (redes fechadas/4G), basta incluir
  * as credenciais em ICE_SERVERS abaixo — ver README.
  */
-const ICE_SERVERS = [
+// STUN ajuda os dois lados a se acharem; em rede fechada/CGNAT (comum no
+// Brasil) só STUN não basta e a tela fica carregando pra sempre — aí quem
+// salva é um servidor TURN, que retransmite o vídeo. O TURN entra por
+// variável de ambiente no servidor (HYPESCAST_TURN_*), sem mexer no código:
+// o cliente busca a lista em /ice-servers e cai nestes STUN se falhar.
+let ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
-  // Exemplo de TURN (descomente e preencha com o seu provedor):
-  // { urls: 'turn:SEU-TURN:3478', username: 'USUARIO', credential: 'SENHA' },
 ];
+fetch('/ice-servers', { cache: 'no-store' })
+  .then((r) => (r.ok ? r.json() : null))
+  .then((d) => { if (d && Array.isArray(d.iceServers) && d.iceServers.length) ICE_SERVERS = d.iceServers; })
+  .catch(() => { /* fica com os STUN padrão */ });
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -57,6 +65,9 @@ let peers = new Map();        // "out:<id>" | "in:<id>" -> RTCPeerConnection
 let pendingIce = new Map();   // mesma chave -> [candidate,...] antes do remoteDescription
 let tiles = new Map();        // broadcasterId -> { tile, video, nome }
 let naoAssistindo = new Set(); // transmissores que fechei no X (parar de assistir)
+let tentativas = new Map();    // broadcasterId -> retries automáticos seguidos
+const MAX_TENTATIVAS = 3;
+const TILE_TIMEOUT_MS = 12000; // sem vídeo nesse tempo = mostra erro + tentar de novo
 
 // ------------------------------------------------------------- loading
 // Tela de abertura com o vídeo aprovado. Sai com fade quando o app conecta,
@@ -290,6 +301,8 @@ function handleMessage(msg) {
       for (const p of participants.values()) {
         if (p.broadcasting && p.id !== selfId && !naoAssistindo.has(p.id)) {
           ensureTile(p.id, p.name);
+          mostrarStatusTile(p.id, 'Conectando…');
+          armarTimeoutTile(p.id);
         }
       }
       updateStage();
@@ -338,6 +351,8 @@ function handleMessage(msg) {
       }
       if (msg.broadcasting && msg.id !== selfId && !naoAssistindo.has(msg.id)) {
         ensureTile(msg.id, p ? p.name : 'Convidado');
+        mostrarStatusTile(msg.id, 'Conectando…');
+        armarTimeoutTile(msg.id);
       }
       if (!msg.broadcasting && msg.id !== selfId) {
         // Parou de transmitir: limpa o "não assistir" pra próxima
@@ -440,7 +455,10 @@ function ensureTile(id, nome) {
     cheia.addEventListener('click', () => {
       if (tile.requestFullscreen) tile.requestFullscreen().catch(() => { /* ok */ });
     });
-    tile.append(video, aoVivo, rotulo, cheia);
+    const status = document.createElement('div');
+    status.className = 'tile-status';
+    status.hidden = true;
+    tile.append(video, aoVivo, rotulo, cheia, status);
     if (id !== selfId) {
       // X bem discreto pra parar de assistir só esta tela (sem sair da
       // sala). Sem texto na tela; o nome fica só no title/aria-label.
@@ -455,7 +473,14 @@ function ensureTile(id, nome) {
       tile.appendChild(fechar);
     }
     els.videos.appendChild(tile);
-    t = { tile, video, rotulo };
+    t = { tile, video, rotulo, status, timer: null };
+    if (id !== selfId) {
+      // Vídeo chegou e tocou: some o aviso e zera os retries.
+      video.addEventListener('playing', () => {
+        tentativas.delete(id);
+        mostrarStatusTile(id, '');
+      });
+    }
     tiles.set(id, t);
   }
   t.rotulo.textContent = nome + (id === selfId ? ' (você)' : '');
@@ -463,9 +488,65 @@ function ensureTile(id, nome) {
   els.palcoVazio.hidden = tiles.size > 0;
   return t;
 }
+// Aviso no meio do tile (conectando / falhou). Antes, quando a conexão
+// não fechava (rede fechada sem TURN, autoplay bloqueado...), o tile
+// ficava preto em loading infinito, sem explicação e sem saída.
+function mostrarStatusTile(id, texto, comBotao) {
+  const t = tiles.get(id);
+  if (!t || !t.status) return;
+  clearTimeout(t.timer); t.timer = null;
+  if (!texto) { t.status.hidden = true; t.status.innerHTML = ''; return; }
+  t.status.hidden = false;
+  t.status.innerHTML = '';
+  const span = document.createElement('span');
+  span.textContent = texto;
+  t.status.appendChild(span);
+  if (comBotao) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = 'Tentar de novo';
+    btn.addEventListener('click', () => { tentativas.delete(id); pedirTelaDeNovo(id); });
+    t.status.appendChild(btn);
+  }
+}
+function armarTimeoutTile(id) {
+  const t = tiles.get(id);
+  if (!t) return;
+  clearTimeout(t.timer);
+  t.timer = setTimeout(() => {
+    if (t.video.readyState >= 2 && !t.video.paused) return; // já tá tocando
+    mostrarStatusTile(id,
+      'Não consegui conectar com essa tela. Pode ser a rede de um dos lados. Tenta de novo:',
+      true);
+  }, TILE_TIMEOUT_MS);
+}
+// Pede uma oferta nova pro transmissor (mesmo sinal do ▶). A partir da
+// 2ª tentativa pede sem preferência de H.264, caso o codec seja o problema.
+function pedirTelaDeNovo(id) {
+  const p = participants.get(id);
+  if (!p || !p.broadcasting || naoAssistindo.has(id)) return;
+  const n = tentativas.get(id) || 0;
+  mostrarStatusTile(id, n ? `Reconectando… (tentativa ${n + 1})` : 'Conectando…');
+  armarTimeoutTile(id);
+  send({ type: 'signal', to: id, data: { kind: 'quero-assistir', tentativa: n } });
+}
+function agendarRetry(id) {
+  if (naoAssistindo.has(id)) return;
+  const n = (tentativas.get(id) || 0) + 1;
+  if (n > MAX_TENTATIVAS) {
+    mostrarStatusTile(id,
+      'Não consegui conectar com essa tela. Pode ser a rede de um dos lados. Tenta de novo:',
+      true);
+    return;
+  }
+  tentativas.set(id, n);
+  setTimeout(() => pedirTelaDeNovo(id), 1000 * n);
+}
 function removeTile(id) {
   const t = tiles.get(id);
   if (!t) return;
+  clearTimeout(t.timer);
+  tentativas.delete(id);
   t.video.srcObject = null;
   t.tile.remove();
   tiles.delete(id);
@@ -496,7 +577,8 @@ function voltarAAssistir(id) {
   if (!p || !p.broadcasting) return;
   naoAssistindo.delete(id);
   ensureTile(id, p.name); // tile aparece na hora; o vídeo chega na oferta
-  send({ type: 'signal', to: id, data: { kind: 'quero-assistir' } });
+  tentativas.delete(id);
+  pedirTelaDeNovo(id);
   renderParticipants();
   updateStage();
 }
@@ -527,7 +609,11 @@ async function copyText(texto, btn) {
 
 // ------------------------------------------------------------- webrtc
 function newPeer(chave) {
+  // Não apaga o pendingIce aqui: candidato que chegou antes da oferta
+  // precisa sobreviver pra ser aplicado nesta conexão nova.
+  const filaIce = pendingIce.get(chave);
   closePeer(chave);
+  if (filaIce && filaIce.length) pendingIce.set(chave, filaIce);
   const [dir, remoteId] = [chave.slice(0, chave.indexOf(':')), chave.slice(chave.indexOf(':') + 1)];
   const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
   peers.set(chave, pc);
@@ -538,8 +624,38 @@ function newPeer(chave) {
       send({ type: 'signal', to: remoteId, data: { kind: 'ice', dir, candidate: ev.candidate } });
     }
   };
+  let desconectadoTimer = null;
   pc.onconnectionstatechange = () => {
-    if (['failed', 'closed'].includes(pc.connectionState)) closePeer(chave);
+    if (peers.get(chave) !== pc) return; // conexão velha, já substituída
+    if (pc.connectionState === 'connected') {
+      clearTimeout(desconectadoTimer);
+      if (dir === 'in') tentativas.delete(remoteId);
+    } else if (pc.connectionState === 'disconnected') {
+      // Pode ser só um soluço de rede: espera 5s antes de desistir.
+      clearTimeout(desconectadoTimer);
+      desconectadoTimer = setTimeout(() => {
+        if (peers.get(chave) === pc && pc.connectionState === 'disconnected') {
+          closePeer(chave);
+          if (dir === 'in') agendarRetry(remoteId);
+        }
+      }, 5000);
+    } else if (pc.connectionState === 'failed') {
+      // ICE não achou caminho (ex.: NAT fechado/CGNAT sem TURN). Antes
+      // fechava em silêncio e o tile ficava em loading infinito; agora
+      // quem assiste pede uma oferta nova, com limite de tentativas.
+      clearTimeout(desconectadoTimer);
+      closePeer(chave);
+      if (dir === 'in') agendarRetry(remoteId);
+    } else if (pc.connectionState === 'closed') {
+      clearTimeout(desconectadoTimer);
+      closePeer(chave);
+    }
+  };
+  pc.oniceconnectionstatechange = () => {
+    if (peers.get(chave) !== pc) return;
+    if (pc.iceConnectionState === 'failed') {
+      try { pc.restartIce(); } catch { /* segue pro retry da oferta */ }
+    }
   };
   return pc;
 }
@@ -557,7 +673,7 @@ async function flushIce(chave, pc) {
 }
 
 // Lado de quem transmite: uma conexão para cada espectador.
-async function createPeerForViewer(viewerId) {
+async function createPeerForViewer(viewerId, opcoes) {
   if (!localStream) return;
   const pc = newPeer('out:' + viewerId);
   for (const track of localStream.getTracks()) pc.addTrack(track, localStream);
@@ -581,6 +697,7 @@ async function createPeerForViewer(viewerId) {
   // travamento pra quem transmite e pra quem assiste. Sem suporte, segue
   // com o codec padrão do navegador, sem erro.
   try {
+    if (opcoes && opcoes.semH264) throw new Error('retry sem H.264');
     const transceiver = pc.getTransceivers().find(
       (t) => t.sender && t.sender.track && t.sender.track.kind === 'video');
     if (transceiver && typeof transceiver.setCodecPreferences === 'function' &&
@@ -602,7 +719,9 @@ async function handleSignal(fromId, data) {
   if (!data) return;
   if (data.kind === 'quero-assistir') {
     // Alguém fechou minha tela no X e quer voltar: mando uma oferta nova.
-    if (localStream) createPeerForViewer(fromId);
+    if (localStream) {
+      createPeerForViewer(fromId, { semH264: (data.tentativa || 0) >= 1 });
+    }
     return;
   }
   if (data.kind === 'offer') {
@@ -612,10 +731,23 @@ async function handleSignal(fromId, data) {
     const chave = 'in:' + fromId;
     const pc = newPeer(chave);
     pc.ontrack = (ev) => {
+      if (peers.get(chave) !== pc) return; // oferta velha, já substituída
       const p = participants.get(fromId);
       const t = ensureTile(fromId, p ? p.name : 'Convidado');
-      t.video.srcObject = ev.streams[0];
-      t.video.play().catch(() => { /* autoplay com som pode pedir clique */ });
+      t.video.srcObject = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
+      // Autoplay com som pode ser bloqueado e o vídeo fica pausado em
+      // loading infinito: se recusar, toca mudo (imagem aparece) e o
+      // som volta num clique no próprio vídeo.
+      t.video.play().catch(() => {
+        t.video.muted = true;
+        t.video.play().catch(() => { /* segue pro timeout do tile */ });
+        mostrarStatusTile(fromId, '🔇 Toque no vídeo pra ouvir o som');
+        t.video.addEventListener('click', function desmutar() {
+          t.video.muted = false;
+          mostrarStatusTile(fromId, '');
+          t.video.removeEventListener('click', desmutar);
+        });
+      });
       updateStage();
     };
     await pc.setRemoteDescription(data.sdp);
