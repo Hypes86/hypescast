@@ -1,0 +1,198 @@
+'use strict';
+/*
+ * HypesCast — servidor de sinalização + arquivos estáticos.
+ *
+ * O vídeo NÃO passa por este servidor: ele vai direto de navegador para
+ * navegador via WebRTC. Aqui só trafegam mensagens pequenas (entrar na sala,
+ * chat e a sinalização offer/answer/ICE do WebRTC).
+ *
+ * Sem banco de dados: as salas vivem na memória e somem quando esvaziam
+ * ou quando o servidor reinicia. É o suficiente para uma guilda.
+ */
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { WebSocketServer } = require('ws');
+
+const PORT = process.env.PORT || 3000;
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const MAX_PARTICIPANTS_PER_ROOM = 50;
+const MAX_CHAT_LENGTH = 500;
+const MAX_NAME_LENGTH = 30;
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.json': 'application/json; charset=utf-8',
+};
+
+const httpServer = http.createServer((req, res) => {
+  const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+  const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
+  const filePath = path.join(PUBLIC_DIR, rel);
+  // Nunca servir nada fora de public/
+  if (!filePath.startsWith(PUBLIC_DIR)) {
+    res.writeHead(403); return res.end('Proibido');
+  }
+  fs.readFile(filePath, (err, data) => {
+    if (err) { res.writeHead(404); return res.end('Não encontrado'); }
+    res.writeHead(200, {
+      'Content-Type': MIME[path.extname(filePath)] || 'application/octet-stream',
+      'Cache-Control': 'no-cache',
+    });
+    res.end(data);
+  });
+});
+
+// ---------------------------------------------------------------- salas
+/** code -> Map<participantId, { ws, name, broadcasting }> */
+const rooms = new Map();
+const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // sem 0/O/1/I/L
+
+function newRoomCode() {
+  let code;
+  do {
+    code = Array.from({ length: 6 }, () =>
+      CODE_CHARS[crypto.randomInt(CODE_CHARS.length)]).join('');
+  } while (rooms.has(code));
+  return code;
+}
+
+function participantsList(room) {
+  return [...room.entries()].map(([id, p]) => ({
+    id, name: p.name, broadcasting: p.broadcasting,
+  }));
+}
+
+function send(ws, msg) {
+  if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg));
+}
+
+function broadcast(room, msg, exceptId) {
+  for (const [id, p] of room) {
+    if (id !== exceptId) send(p.ws, msg);
+  }
+}
+
+function leaveRoom(state) {
+  if (!state.code) return;
+  const room = rooms.get(state.code);
+  if (room) {
+    room.delete(state.id);
+    broadcast(room, { type: 'participant-left', id: state.id });
+    if (room.size === 0) rooms.delete(state.code);
+  }
+  state.code = null;
+}
+
+function joinRoom(ws, state, code, rawName) {
+  const room = rooms.get(code);
+  if (!room) return send(ws, { type: 'error', message: 'Sala não encontrada. Confira o código.' });
+  if (room.size >= MAX_PARTICIPANTS_PER_ROOM) {
+    return send(ws, { type: 'error', message: 'Sala cheia.' });
+  }
+  leaveRoom(state);
+  state.code = code;
+  state.name = String(rawName || 'Convidado').trim().slice(0, MAX_NAME_LENGTH) || 'Convidado';
+  room.set(state.id, { ws, name: state.name, broadcasting: false });
+  send(ws, {
+    type: 'joined',
+    code,
+    selfId: state.id,
+    participants: participantsList(room),
+  });
+  broadcast(room, {
+    type: 'participant-joined',
+    participant: { id: state.id, name: state.name, broadcasting: false },
+  }, state.id);
+}
+
+// ---------------------------------------------------------------- websocket
+const wss = new WebSocketServer({ server: httpServer });
+
+wss.on('connection', (ws) => {
+  const state = { id: crypto.randomUUID(), code: null, name: 'Convidado' };
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+
+  ws.on('message', (raw) => {
+    let msg;
+    try { msg = JSON.parse(raw); } catch { return; }
+    if (!msg || typeof msg.type !== 'string') return;
+
+    switch (msg.type) {
+      case 'create-room': {
+        const code = newRoomCode();
+        rooms.set(code, new Map());
+        joinRoom(ws, state, code, msg.name);
+        break;
+      }
+      case 'join-room': {
+        const code = String(msg.code || '').trim().toUpperCase();
+        joinRoom(ws, state, code, msg.name);
+        break;
+      }
+      case 'leave':
+        leaveRoom(state);
+        break;
+      case 'set-broadcasting': {
+        const room = rooms.get(state.code);
+        const me = room && room.get(state.id);
+        if (!me) break;
+        const want = !!msg.broadcasting;
+        if (want) {
+          const other = [...room.entries()].find(([id, p]) => id !== state.id && p.broadcasting);
+          if (other) {
+            send(ws, { type: 'error', message: `${other[1].name} já está transmitindo. Só um transmissor por vez.` });
+            break;
+          }
+        }
+        me.broadcasting = want;
+        broadcast(room, { type: 'broadcasting', id: state.id, broadcasting: want });
+        break;
+      }
+      case 'signal': {
+        // Repassa offer/answer/ICE só para o destinatário, dentro da mesma sala.
+        const room = rooms.get(state.code);
+        const target = room && room.get(String(msg.to || ''));
+        if (target) send(target.ws, { type: 'signal', from: state.id, data: msg.data });
+        break;
+      }
+      case 'chat': {
+        const room = rooms.get(state.code);
+        if (!room) break;
+        const text = String(msg.text || '').trim().slice(0, MAX_CHAT_LENGTH);
+        if (!text) break;
+        broadcast(room, {
+          type: 'chat', fromId: state.id, name: state.name, text, ts: Date.now(),
+        });
+        break;
+      }
+      case 'ping':
+        send(ws, { type: 'pong' });
+        break;
+    }
+  });
+
+  ws.on('close', () => leaveRoom(state));
+  ws.on('error', () => leaveRoom(state));
+});
+
+// Derruba conexões mortas (celular que saiu da rede, aba congelada etc.)
+const heartbeat = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (!ws.isAlive) { ws.terminate(); continue; }
+    ws.isAlive = false;
+    ws.ping();
+  }
+}, 30000);
+wss.on('close', () => clearInterval(heartbeat));
+
+httpServer.listen(PORT, () => {
+  console.log(`HypesCast no ar: http://localhost:${PORT}`);
+});
