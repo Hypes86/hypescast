@@ -663,7 +663,104 @@ function closePeer(chave) {
   const pc = peers.get(chave);
   if (pc) { try { pc.close(); } catch { /* ok */ } peers.delete(chave); }
   pendingIce.delete(chave);
+  // Saiu um espectador: sobra upload pros que ficaram.
+  if (chave.startsWith('out:')) aplicarOrcamentoUpload();
 }
+
+// ------------------------------------------------- qualidade adaptativa
+// Arquitetura mesh: quem transmite manda uma CÓPIA separada do vídeo pra
+// cada espectador. Com teto fixo de 10 Mbps por espectador, 3 amigos =
+// 30 Mbps de upload — estoura qualquer internet residencial, o WebRTC
+// entra em congestionamento e degrada tudo até virar borrão (era o
+// "qualidade uma bosta": não faltava bitrate no papel, sobrava cópia).
+// Agora existe um ORÇAMENTO TOTAL de upload dividido entre os
+// espectadores ativos, reajustado ao vivo quando entra/sai gente.
+// Meta: padrão da transmissão antiga do Discord — 720p60 nítido de
+// base, 1080p60 só quando cabe (1 espectador), ~6-8 Mbps por fluxo:
+//   1 espectador  -> 1080p60, 8 Mbps (padrão Discord Nitro)
+//   2             -> 720p60, 7 Mbps cada (14 no total; iguala Discord)
+//   3             -> 720p60, ~4,6 Mbps cada (bom, um degrau abaixo)
+//   4             -> 720p60, 3,5 Mbps cada (aceitável)
+//   5+            -> 540p60, piso 2,5 Mbps (mesh no limite; pra igualar
+//                    o Discord com muita gente só com servidor SFU,
+//                    que recebe 1 cópia e redistribui — o Discord faz
+//                    exatamente isso, por isso não pesa no upload dele)
+const ORCAMENTO_UPLOAD = 14_000_000; // teto total de vídeo, bps
+const BITRATE_MAX_ESPECTADOR = 8_000_000;
+const BITRATE_MIN_ESPECTADOR = 2_500_000;
+function perfilPorEspectadores(n) {
+  if (n <= 0) return null;
+  const bitrate = Math.round(Math.min(
+    BITRATE_MAX_ESPECTADOR,
+    Math.max(BITRATE_MIN_ESPECTADOR, ORCAMENTO_UPLOAD / n)));
+  // Captura é 1920x1080; o encoder reduz antes de comprimir conforme a
+  // lotação: 720p com bitrate que cabe fica nítido, enquanto 1080p
+  // faminto vira papa. scaleResolutionDownBy é barato (GPU/encoder) e
+  // muda ao vivo, sem renegociar a conexão.
+  const escala = n === 1 ? 1 : n <= 4 ? 1.5 : 2; // 1080p / 720p / 540p
+  return { bitrate, escala };
+}
+function aplicarOrcamentoUpload() {
+  const saidas = [...peers.entries()].filter(([chave]) => chave.startsWith('out:'));
+  const perfil = perfilPorEspectadores(saidas.length);
+  if (!perfil) return;
+  for (const [, pc] of saidas) {
+    const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
+    if (!sender) continue;
+    try {
+      const params = sender.getParameters();
+      params.encodings = [{
+        ...(params.encodings && params.encodings[0]),
+        maxBitrate: perfil.bitrate,
+        maxFramerate: 60,
+        scaleResolutionDownBy: perfil.escala,
+      }];
+      // 'balanced': se a rede apertar, o encoder equilibra resolução e
+      // fps. 'maintain-framerate' derrubava a resolução até virar papa;
+      // 'maintain-resolution' segurava quadro e travava o jogo.
+      params.degradationPreference = 'balanced';
+      sender.setParameters(params).catch(() => { /* navegador não aceitou */ });
+    } catch { /* segue com o perfil anterior */ }
+  }
+  console.info(`[HypesCast] ${saidas.length} espectador(es): ` +
+    `${(perfil.bitrate / 1e6).toFixed(1)} Mbps cada, escala ${perfil.escala}`);
+}
+
+// Diagnóstico: no console do navegador, `await hypescastStats()` mostra
+// bitrate real, fps, resolução enviada, perda e o motivo da limitação
+// (bandwidth/cpu/none) de cada espectador. Nada disso aparece na tela.
+const statsAnteriores = new Map();
+window.hypescastStats = async function hypescastStats() {
+  const resultado = [];
+  for (const [chave, pc] of peers.entries()) {
+    if (!chave.startsWith('out:')) continue;
+    const relatorio = await pc.getStats();
+    let saida = null; let codec = '';
+    relatorio.forEach((r) => {
+      if (r.type === 'outbound-rtp' && r.kind === 'video') saida = r;
+      if (r.type === 'codec' && saida && r.id === saida.codecId) codec = r.mimeType;
+    });
+    if (!saida) continue;
+    const anterior = statsAnteriores.get(chave);
+    const agora = saida.timestamp;
+    const bitrateReal = anterior && agora > anterior.timestamp
+      ? Math.round(8 * (saida.bytesSent - anterior.bytesSent) /
+          ((agora - anterior.timestamp) / 1000))
+      : null;
+    statsAnteriores.set(chave, { bytesSent: saida.bytesSent, timestamp: agora });
+    resultado.push({
+      espectador: chave.slice(4),
+      codec,
+      bitrateMbps: bitrateReal ? +(bitrateReal / 1e6).toFixed(2) : null,
+      fps: saida.framesPerSecond ?? null,
+      resolucao: saida.frameWidth ? `${saida.frameWidth}x${saida.frameHeight}` : null,
+      pacotesPerdidos: saida.packetsLost ?? null,
+      limitacao: saida.qualityLimitationReason || null,
+    });
+  }
+  console.table(resultado);
+  return resultado;
+};
 async function flushIce(chave, pc) {
   const fila = pendingIce.get(chave) || [];
   pendingIce.delete(chave);
@@ -677,25 +774,26 @@ async function createPeerForViewer(viewerId, opcoes) {
   if (!localStream) return;
   const pc = newPeer('out:' + viewerId);
   for (const track of localStream.getTracks()) pc.addTrack(track, localStream);
-  // Perfil inteligente pra jogo rápido (CS travava e ficava ruim): o teto
-  // antigo de 20 Mbps por espectador estourava o upload de quem transmite,
-  // congestionava a conexão e o WebRTC derrubava a qualidade. 10 Mbps por
-  // espectador ainda é alto pra 1080p e cabe em muito mais conexões.
-  // Fluidez em primeiro lugar (fps liso entre ~30 e 100, conforme o
-  // monitor/captura de quem transmite): maxFramerate 100 e
-  // 'maintain-framerate' — se a rede apertar, baixa a resolução antes de
-  // derrubar o fps, pra imagem continuar lisa em vez de travar.
-  const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
-  if (sender) {
-    const params = sender.getParameters();
-    params.encodings = [{ maxBitrate: 10_000_000, maxFramerate: 100 }];
-    params.degradationPreference = 'maintain-framerate';
-    sender.setParameters(params).catch(() => { /* navegador não aceitou */ });
+  // Qualidade adaptativa: o bitrate desta conexão sai do orçamento total
+  // de upload dividido pelos espectadores (ver aplicarOrcamentoUpload).
+  // Entrou gente nova, todo mundo reajusta junto — ninguém estoura o
+  // upload de quem transmite.
+  aplicarOrcamentoUpload();
+  // Áudio do jogo com teto generoso (Opus): som limpo custa pouco upload.
+  const senderAudio = pc.getSenders().find((s) => s.track && s.track.kind === 'audio');
+  if (senderAudio) {
+    try {
+      const params = senderAudio.getParameters();
+      params.encodings = [{ ...(params.encodings && params.encodings[0]), maxBitrate: 128_000 }];
+      senderAudio.setParameters(params).catch(() => { /* ok */ });
+    } catch { /* ok */ }
   }
-  // Prefere H.264: na maioria dos PCs ele codifica por hardware (placa de
-  // vídeo), gastando bem menos CPU que VP8/VP9 enquanto o jogo roda — menos
-  // travamento pra quem transmite e pra quem assiste. Sem suporte, segue
-  // com o codec padrão do navegador, sem erro.
+  // Prefere H.264: VP9/AV1 comprimem ~30% melhor, mas codificar 900p60
+  // neles é quase sempre por software e rouba CPU do jogo — o CS trava
+  // pra quem transmite. H.264 na maioria dos PCs codifica por hardware
+  // (placa de vídeo), então a imagem sai lisa sem pesar. Sem suporte,
+  // segue com o codec padrão do navegador, sem erro; no retry de
+  // conexão a preferência cai fora (fallback já existente).
   try {
     if (opcoes && opcoes.semH264) throw new Error('retry sem H.264');
     const transceiver = pc.getTransceivers().find(
@@ -790,15 +888,16 @@ function clearRemoteVideos() {
 // aba/janela onde o navegador suporta. No app desktop, o Electron já
 // entrega a tela principal direto.
 async function captureBroadcastStream(telaInteira) {
-  // Teto de captura 1920x1080: monitor 2K/4K sem teto gera imagem gigante
-  // que não cabe no upload e vira travamento/qualidade ruim. 1080p nítido
-  // é o ponto certo pra jogo. FPS liso: ideal 60, teto 100 — quem tem
-  // monitor de 100Hz+ transmite mais fluido; o navegador pode limitar a
-  // captura a 60 em alguns casos. (A gravação de tela não tem esse teto.)
+  // Captura 1920x1080 a 60fps fixos (padrão Discord): nada de 100fps —
+  // capturar/codificar acima de 60 só rouba CPU e upload sem ganho
+  // visível pra quem assiste, e era parte do borrão. A resolução que
+  // cada espectador recebe (1080p/720p/540p) é decidida no encoder
+  // pelo orçamento de upload (perfilPorEspectadores), ao vivo.
+  // (A gravação de tela continua sem esse teto.)
   const videoBase = {
     width: { ideal: 1920, max: 1920 },
     height: { ideal: 1080, max: 1080 },
-    frameRate: { ideal: 60, max: 100 },
+    frameRate: { ideal: 60, max: 60 },
   };
   if (!telaInteira) {
     return navigator.mediaDevices.getDisplayMedia({
