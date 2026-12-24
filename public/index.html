@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HypesCast — transmissão da guilda</title>
+<meta name="description" content="HypesCast: compartilhe sua tela com a guilda Black Dust, direto pelo navegador.">
+<link rel="icon" href="logo.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topo">
+  <div class="logo"><img src="logo.png" alt="Logo HypesCast" width="56" height="56"></div>
+  <div>
+    <h1>Hypes<span>Cast</span></h1>
+    <p>Transmissão de tela da guilda Black Dust · Hypes Place</p>
+  </div>
+  <div id="status-conexao" class="status" title="Estado da conexão com o servidor">● conectando…</div>
+</header>
+
+<main>
+  <!-- ============ LOBBY ============ -->
+  <section id="lobby" class="cartao">
+    <label for="nome">Seu nome na sala</label>
+    <input id="nome" type="text" maxlength="30" placeholder="Ex.: Matheus" autocomplete="nickname">
+
+    <button id="btn-criar" class="primario">🔥 Criar sala e pegar o código</button>
+
+    <div class="divisor"><span>ou entre numa sala</span></div>
+
+    <label for="codigo">Código da sala (6 caracteres)</label>
+    <div class="linha">
+      <input id="codigo" type="text" maxlength="6" placeholder="ABC123" autocomplete="off"
+             autocapitalize="characters" spellcheck="false">
+      <button id="btn-entrar" class="secundario">Entrar</button>
+    </div>
+
+    <p id="lobby-erro" class="erro" role="alert" hidden></p>
+    <p class="dica">Quem transmite usa o Chrome ou Edge no PC. Quem assiste pode estar no celular.
+      Sem instalar nada: o vídeo vai direto de navegador para navegador.</p>
+  </section>
+
+  <!-- ============ SALA ============ -->
+  <section id="sala" hidden>
+    <div class="sala-topo">
+      <div>Sala <strong id="sala-codigo" class="codigo-grande"></strong></div>
+      <div class="sala-acoes">
+        <button id="btn-copiar-codigo" class="mini">Copiar código</button>
+        <button id="btn-copiar-link" class="mini">Copiar link da sala</button>
+        <button id="btn-sair" class="mini perigo">Sair</button>
+      </div>
+    </div>
+
+    <div class="grade">
+      <div class="palco-wrap">
+        <div id="palco" class="palco">
+          <video id="video" autoplay playsinline controls hidden></video>
+          <div id="palco-vazio" class="palco-vazio">
+            <div class="chama">🔥💧</div>
+            <p id="palco-msg">Palco livre. Alguém precisa apertar <strong>Transmitir tela</strong>.</p>
+          </div>
+          <div id="ao-vivo" class="ao-vivo" hidden>● AO VIVO <span id="ao-vivo-quem"></span></div>
+        </div>
+
+        <div class="controles">
+          <button id="btn-transmitir" class="primario">📺 Transmitir tela</button>
+          <button id="btn-parar" class="perigo" hidden>⏹ Parar transmissão</button>
+          <button id="btn-tela-cheia" class="secundario">⛶ Tela cheia</button>
+          <button id="btn-reconectar" class="secundario">↻ Reconectar</button>
+        </div>
+        <p id="sala-erro" class="erro" role="alert" hidden></p>
+        <p class="dica">Para transmitir com som do jogo, marque <strong>“Compartilhar áudio”</strong>
+          na janela que o navegador abrir (funciona melhor compartilhando a tela inteira ou uma aba).</p>
+      </div>
+
+      <aside class="lateral">
+        <h2>Na sala (<span id="qtd">0</span>)</h2>
+        <ul id="participantes"></ul>
+
+        <h2>Chat</h2>
+        <div id="chat" class="chat" aria-live="polite"></div>
+        <form id="chat-form" class="linha">
+          <input id="chat-input" type="text" maxlength="500" placeholder="Mensagem…" autocomplete="off">
+          <button type="submit" class="secundario">Enviar</button>
+        </form>
+      </aside>
+    </div>
+  </section>
+</main>
+
+<footer>HypesCast · fogo e água · feito para a Black Dust</footer>
+<script src="app.js"></script>
+</body>
+</html>
