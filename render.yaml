@@ -5,3 +5,17 @@ services:
     plan: free
     buildCommand: npm install
     startCommand: npm start
+    envVars:
+      # Cloudflare Realtime (opcional): sem preencher, o app roda no
+      # mesh atual. Preenchendo, usa SFU+TURN da Cloudflare.
+      # Passo a passo no README, secao "Qualidade padrao Discord".
+      - key: CLOUDFLARE_REALTIME_APP_ID
+        sync: false
+      - key: CLOUDFLARE_REALTIME_APP_SECRET
+        sync: false
+      - key: CLOUDFLARE_TURN_KEY_ID
+        sync: false
+      - key: CLOUDFLARE_TURN_KEY_SECRET
+        sync: false
+      - key: HYPESCAST_CLOUDFLARE_MONTHLY_LIMIT_GB
+        value: "900"
