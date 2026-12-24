@@ -56,6 +56,7 @@ let maxBroadcasters = 4;      // limite de transmissores simultâneos (vem do se
 let peers = new Map();        // "out:<id>" | "in:<id>" -> RTCPeerConnection
 let pendingIce = new Map();   // mesma chave -> [candidate,...] antes do remoteDescription
 let tiles = new Map();        // broadcasterId -> { tile, video, nome }
+let naoAssistindo = new Set(); // transmissores que fechei no X (parar de assistir)
 
 // ------------------------------------------------------------- loading
 // Tela de abertura com o vídeo aprovado. Sai com fade quando o app conecta,
@@ -153,6 +154,78 @@ function escapeHtml(s) {
   }[c]));
 }
 
+// ------------------------------------------------------------- sons
+// Dois sons curtos sintetizados (sem arquivos externos), pedidos pelo
+// Matheus: A) alguém da sala parou de transmitir — dois tons graves
+// descendentes, tipo "desligou"; B) eu parei de assistir/saí da
+// transmissão — dois toques suaves e agudos, bem diferentes do A.
+// As prévias em artes/som-*.wav usam exatamente estas frequências,
+// durações e envelope.
+const SONS = {
+  parouDeTransmitir: {
+    tipo: 'triangle', volume: 0.45,
+    notas: [
+      { freq: 392.00, inicio: 0.00, dur: 0.18 },
+      { freq: 261.63, inicio: 0.16, dur: 0.30 },
+    ],
+  },
+  pareiDeAssistir: {
+    tipo: 'sine', volume: 0.38,
+    notas: [
+      { freq: 659.25, inicio: 0.00, dur: 0.14 },
+      { freq: 880.00, inicio: 0.15, dur: 0.18 },
+    ],
+  },
+};
+let audioCtx = null;
+function desbloquearAudio() {
+  // Autoplay policy: só cria/resume o AudioContext em gesto do usuário.
+  try {
+    if (!audioCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      audioCtx = new Ctx();
+    }
+    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => { /* ok */ });
+  } catch { /* sem áudio: segue em silêncio, sem quebrar nada */ }
+}
+window.addEventListener('pointerdown', desbloquearAudio, { capture: true });
+window.addEventListener('keydown', desbloquearAudio, { capture: true });
+
+function agendarSom(som) {
+  const agora = audioCtx.currentTime;
+  for (const nota of som.notas) {
+    const osc = audioCtx.createOscillator();
+    const ganho = audioCtx.createGain();
+    osc.type = som.tipo;
+    osc.frequency.value = nota.freq;
+    const t0 = agora + nota.inicio;
+    ganho.gain.setValueAtTime(0.0001, t0);
+    ganho.gain.linearRampToValueAtTime(som.volume, t0 + 0.012);
+    ganho.gain.exponentialRampToValueAtTime(0.0001, t0 + nota.dur);
+    osc.connect(ganho).connect(audioCtx.destination);
+    osc.start(t0);
+    osc.stop(t0 + nota.dur + 0.02);
+  }
+}
+function tocarSom(nome) {
+  try {
+    if (!audioCtx) return; // nenhum gesto ainda: silêncio, sem erro
+    if (audioCtx.state === 'running') { agendarSom(SONS[nome]); return; }
+    // Suspenso (ex.: clique em Sair acabou de acontecer): tenta resumir,
+    // mas só toca se liberar na hora — nada de som atrasado minutos depois.
+    const pedidoEm = Date.now();
+    audioCtx.resume().then(() => {
+      if (audioCtx.state === 'running' && Date.now() - pedidoEm < 800) {
+        agendarSom(SONS[nome]);
+      }
+    }).catch(() => { /* bloqueado: silêncio */ });
+  } catch { /* áudio indisponível: silêncio */ }
+}
+function estouAssistindoAlguem() {
+  return [...tiles.keys()].some((id) => id !== selfId);
+}
+
 // ------------------------------------------------------------- websocket
 function connect() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -207,7 +280,9 @@ function handleMessage(msg) {
       showRoom();
       renderParticipants();
       for (const p of participants.values()) {
-        if (p.broadcasting && p.id !== selfId) ensureTile(p.id, p.name);
+        if (p.broadcasting && p.id !== selfId && !naoAssistindo.has(p.id)) {
+          ensureTile(p.id, p.name);
+        }
       }
       updateStage();
       if (!wasReconnect) systemMsg(`Você entrou na sala ${msg.code}.`);
@@ -232,7 +307,10 @@ function handleMessage(msg) {
     }
     case 'participant-left': {
       const p = participants.get(msg.id);
+      // Saiu da sala transmitindo = parou de transmitir pros outros: som A.
+      if (p && p.broadcasting && msg.id !== selfId) tocarSom('parouDeTransmitir');
       participants.delete(msg.id);
+      naoAssistindo.delete(msg.id);
       closePeer('out:' + msg.id);
       closePeer('in:' + msg.id);
       removeTile(msg.id);
@@ -243,15 +321,24 @@ function handleMessage(msg) {
     }
     case 'broadcasting': {
       const p = participants.get(msg.id);
+      const estavaTransmitindo = !!(p && p.broadcasting);
       if (p) p.broadcasting = msg.broadcasting;
-      renderParticipants();
-      if (msg.broadcasting && msg.id !== selfId) {
+      // Outra pessoa parou de transmitir: som A pra quem está na sala.
+      // Quem parou a própria transmissão não ouve (já sabe que parou).
+      if (!msg.broadcasting && msg.id !== selfId && estavaTransmitindo) {
+        tocarSom('parouDeTransmitir');
+      }
+      if (msg.broadcasting && msg.id !== selfId && !naoAssistindo.has(msg.id)) {
         ensureTile(msg.id, p ? p.name : 'Convidado');
       }
       if (!msg.broadcasting && msg.id !== selfId) {
+        // Parou de transmitir: limpa o "não assistir" pra próxima
+        // transmissão dele aparecer normal de novo.
+        naoAssistindo.delete(msg.id);
         closePeer('in:' + msg.id);
         removeTile(msg.id);
       }
+      renderParticipants();
       updateStage();
       break;
     }
@@ -288,6 +375,10 @@ function renderParticipants() {
   els.qtd.textContent = participants.size;
   els.participantes.innerHTML = [...participants.values()].map((p) => `
     <li>${escapeHtml(p.name)}${p.id === selfId ? ' (você)' : ''}
+      ${p.broadcasting && naoAssistindo.has(p.id)
+        ? `<button type="button" class="voltar-assistir" data-voltar="${escapeHtml(p.id)}"
+             title="Voltar a assistir" aria-label="Voltar a assistir ${escapeHtml(p.name)}">▶</button>`
+        : ''}
       ${p.broadcasting ? '<span class="tag">📺 TRANSMITINDO</span>' : ''}</li>`).join('');
 }
 function updateStage() {
@@ -313,7 +404,9 @@ function updateStage() {
     }
   }
   if (tiles.size === 0) {
-    els.palcoMsg.innerHTML = 'Palco livre. Alguém precisa apertar <strong>Transmitir tela</strong>.';
+    els.palcoMsg.innerHTML = lista.some((p) => p.id !== selfId)
+      ? 'Você parou de assistir. Pra voltar, aperta o ▶ do lado do nome na lista.'
+      : 'Palco livre. Alguém precisa apertar <strong>Transmitir tela</strong>.';
   }
 }
 function ensureTile(id, nome) {
@@ -339,6 +432,19 @@ function ensureTile(id, nome) {
       if (tile.requestFullscreen) tile.requestFullscreen().catch(() => { /* ok */ });
     });
     tile.append(video, aoVivo, rotulo, cheia);
+    if (id !== selfId) {
+      // X bem discreto pra parar de assistir só esta tela (sem sair da
+      // sala). Sem texto na tela; o nome fica só no title/aria-label.
+      tile.classList.add('tile-assistindo');
+      const fechar = document.createElement('button');
+      fechar.className = 'tile-fechar';
+      fechar.type = 'button';
+      fechar.title = 'Parar de assistir';
+      fechar.setAttribute('aria-label', 'Parar de assistir');
+      fechar.textContent = '×';
+      fechar.addEventListener('click', () => pararDeAssistir(id));
+      tile.appendChild(fechar);
+    }
     els.videos.appendChild(tile);
     t = { tile, video, rotulo };
     tiles.set(id, t);
@@ -356,6 +462,34 @@ function removeTile(id) {
   tiles.delete(id);
   els.videos.dataset.count = String(tiles.size);
   els.palcoVazio.hidden = tiles.size > 0;
+}
+// Fecha só a tela de um transmissor: encerra minha conexão de recebimento
+// ("in:<id>") e some com o tile, sem sair da sala, sem mexer nas outras
+// telas nem na minha transmissão. Pra voltar, o ▶ na lista de
+// participantes pede uma oferta nova pra ele (sinal "quero-assistir").
+function pararDeAssistir(id) {
+  if (id === selfId || !tiles.has(id)) return;
+  naoAssistindo.add(id);
+  const t = tiles.get(id);
+  if (t && t.video.srcObject) {
+    for (const track of t.video.srcObject.getTracks()) {
+      try { track.stop(); } catch { /* ok */ }
+    }
+  }
+  closePeer('in:' + id);
+  removeTile(id);
+  tocarSom('pareiDeAssistir');
+  renderParticipants();
+  updateStage();
+}
+function voltarAAssistir(id) {
+  const p = participants.get(id);
+  if (!p || !p.broadcasting) return;
+  naoAssistindo.delete(id);
+  ensureTile(id, p.name); // tile aparece na hora; o vídeo chega na oferta
+  send({ type: 'signal', to: id, data: { kind: 'quero-assistir' } });
+  renderParticipants();
+  updateStage();
 }
 function systemMsg(texto) {
   const div = document.createElement('div');
@@ -434,7 +568,14 @@ async function createPeerForViewer(viewerId) {
 
 async function handleSignal(fromId, data) {
   if (!data) return;
+  if (data.kind === 'quero-assistir') {
+    // Alguém fechou minha tela no X e quer voltar: mando uma oferta nova.
+    if (localStream) createPeerForViewer(fromId);
+    return;
+  }
   if (data.kind === 'offer') {
+    // Fechei esta tela no X: ignoro ofertas novas até eu voltar pelo ▶.
+    if (naoAssistindo.has(fromId)) return;
     // Recebo a tela de quem transmite (mesmo que eu também esteja transmitindo).
     const chave = 'in:' + fromId;
     const pc = newPeer(chave);
@@ -468,6 +609,7 @@ async function handleSignal(fromId, data) {
 }
 
 function clearRemoteVideos() {
+  naoAssistindo.clear(); // sair/reconectar volta a assistir todo mundo
   for (const chave of [...peers.keys()]) {
     if (chave.startsWith('in:')) closePeer(chave);
   }
@@ -723,6 +865,8 @@ $('btn-tela-cheia').addEventListener('click', () => {
   if (els.palco.requestFullscreen) els.palco.requestFullscreen().catch(() => { /* ok */ });
 });
 $('btn-reconectar').addEventListener('click', () => {
+  // Reconectar derruba as telas que eu assistia: som B (parei de assistir).
+  if (estouAssistindoAlguem()) tocarSom('pareiDeAssistir');
   systemMsg('Reconectando…');
   // Fecha as conexões de vídeo que recebo; ao voltar pra sala, cada
   // transmissor me vê como novo participante e me manda uma oferta nova.
@@ -733,6 +877,9 @@ $('btn-copiar-codigo').addEventListener('click', (ev) => copyText(roomCode, ev.t
 $('btn-copiar-link').addEventListener('click', (ev) =>
   copyText(`${location.origin}${location.pathname}?room=${roomCode}`, ev.target));
 $('btn-sair').addEventListener('click', () => {
+  // Não há botão "parar de assistir" separado: sair da sala assistindo
+  // a tela de alguém é o ponto real de sair da transmissão — som B.
+  if (estouAssistindoAlguem()) tocarSom('pareiDeAssistir');
   stopRecording(); // salva a gravação antes de voltar pro lobby
   stopBroadcast(true);
   clearRemoteVideos();
@@ -744,6 +891,10 @@ $('btn-sair').addEventListener('click', () => {
   els.sala.hidden = true;
   els.lobby.hidden = false;
   history.replaceState(null, '', location.pathname);
+});
+els.participantes.addEventListener('click', (ev) => {
+  const btn = ev.target.closest('[data-voltar]');
+  if (btn) voltarAAssistir(btn.dataset.voltar);
 });
 $('chat-form').addEventListener('submit', (ev) => {
   ev.preventDefault();

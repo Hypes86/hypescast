@@ -98,6 +98,25 @@ button:disabled{opacity:.45;cursor:not-allowed}
   position:absolute;top:8px;right:8px;background:rgba(2,6,15,.78);
   border:1px solid var(--borda);padding:6px 10px;font-size:13px;border-radius:8px;
 }
+/* X discreto de parar de assistir: círculo pequeno e quase invisível,
+   só realça quando o mouse passa pelo tile. Sem texto, sem informação. */
+.tile-assistindo .tile-cheia{right:42px}
+.tile .tile-fechar{
+  position:absolute;top:8px;right:8px;width:26px;height:26px;padding:0;
+  border-radius:50%;border:1px solid rgba(255,255,255,.25);
+  background:rgba(2,6,15,.55);color:#fff;font-size:16px;line-height:1;
+  opacity:.35;transition:opacity .15s,background .15s;
+}
+.tile:hover .tile-fechar,.tile .tile-fechar:focus-visible{opacity:.85}
+.tile .tile-fechar:hover{opacity:1;background:rgba(200,30,58,.85)}
+/* ▶ discreto pra voltar a assistir, só na lista de participantes e só
+   pra quem eu fechei no X. */
+.voltar-assistir{
+  float:right;margin-left:8px;padding:1px 8px;font-size:11px;
+  border-radius:999px;background:rgba(46,166,255,.18);
+  border:1px solid var(--borda);color:var(--agua);opacity:.8;
+}
+.voltar-assistir:hover{opacity:1}
 .tile:fullscreen{aspect-ratio:auto}
 .palco-vazio{text-align:center;color:var(--muted);padding:20px}
 .palco-vazio .chama{font-size:52px;margin-bottom:8px}
