@@ -3,17 +3,18 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>HypesCast — transmissão da guilda</title>
-<meta name="description" content="HypesCast: compartilhe sua tela com a guilda Black Dust, direto pelo navegador.">
+<title>HypesCast</title>
+<meta name="description" content="HypesCast">
 <link rel="icon" href="logo.png">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+<div class="bg"><img class="bg-slide ativa" src="fundo-a.webp" alt=""><img class="bg-slide" src="fundo-b.webp" alt=""><img class="bg-slide" src="fundo-c.webp" alt=""><img class="bg-slide" src="fundo-d.webp" alt=""><div class="bg-veu"></div></div>
 <header class="topo">
-  <div class="logo"><img src="logo.png" alt="Logo HypesCast" width="56" height="56"></div>
+  <div class="logo"><img src="logo-app.png" alt="Logo HypesCast" width="72" height="72"></div>
   <div>
-    <h1>Hypes<span>Cast</span></h1>
-    <p>Transmissão de tela da guilda Black Dust · Hypes Place</p>
+    
+    
   </div>
   <div id="status-conexao" class="status" title="Estado da conexão com o servidor">● conectando…</div>
 </header>
@@ -21,14 +22,14 @@
 <main>
   <!-- ============ LOBBY ============ -->
   <section id="lobby" class="cartao">
-    <label for="nome">Seu nome na sala</label>
+    <label for="nome">Seu nome</label>
     <input id="nome" type="text" maxlength="30" placeholder="Ex.: Matheus" autocomplete="nickname">
 
-    <button id="btn-criar" class="primario">🔥 Criar sala e pegar o código</button>
+    <button id="btn-criar" class="primario">Criar sala</button>
 
     <div class="divisor"><span>ou entre numa sala</span></div>
 
-    <label for="codigo">Código da sala (6 caracteres)</label>
+    <label for="codigo">Código da sala</label>
     <div class="linha">
       <input id="codigo" type="text" maxlength="6" placeholder="ABC123" autocomplete="off"
              autocapitalize="characters" spellcheck="false">
@@ -36,8 +37,6 @@
     </div>
 
     <p id="lobby-erro" class="erro" role="alert" hidden></p>
-    <p class="dica">Quem transmite usa o Chrome ou Edge no PC. Quem assiste pode estar no celular.
-      Sem instalar nada: o vídeo vai direto de navegador para navegador.</p>
   </section>
 
   <!-- ============ SALA ============ -->
@@ -63,14 +62,12 @@
         </div>
 
         <div class="controles">
-          <button id="btn-transmitir" class="primario">📺 Transmitir tela</button>
+          <button id="btn-transmitir" class="primario">Transmitir tela</button>
           <button id="btn-parar" class="perigo" hidden>⏹ Parar transmissão</button>
           <button id="btn-tela-cheia" class="secundario">⛶ Tela cheia</button>
           <button id="btn-reconectar" class="secundario">↻ Reconectar</button>
         </div>
         <p id="sala-erro" class="erro" role="alert" hidden></p>
-        <p class="dica">Para transmitir com som do jogo, marque <strong>“Compartilhar áudio”</strong>
-          na janela que o navegador abrir (funciona melhor compartilhando a tela inteira ou uma aba).</p>
       </div>
 
       <aside class="lateral">
@@ -88,7 +85,8 @@
   </section>
 </main>
 
-<footer>HypesCast · fogo e água · feito para a Black Dust</footer>
+
 <script src="app.js"></script>
+<script>(function(){var s=document.querySelectorAll(".bg-slide"),i=0;setInterval(function(){s[i].classList.remove("ativa");i=(i+1)%s.length;s[i].classList.add("ativa")},7000)})();</script>
 </body>
 </html>
