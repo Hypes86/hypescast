@@ -2,12 +2,17 @@
 /*
  * HypesCast — cliente.
  *
- * Como funciona: o servidor só apresenta as pessoas (sala + chat) e repassa
- * a sinalização do WebRTC. O vídeo vai direto do navegador de quem transmite
- * para o navegador de cada espectador (uma conexão por espectador).
- *
- * Para adicionar um servidor TURN depois (redes fechadas/4G), basta incluir
- * as credenciais em ICE_SERVERS abaixo — ver README.
+ * Como funciona: o servidor apresenta as pessoas (sala + chat) e repassa
+ * a sinalização. O vídeo tem dois caminhos:
+ *  - SFU (Cloudflare Realtime configurada no servidor): quem transmite
+ *    manda UMA cópia 720p60 pro servidor da Cloudflare e cada espectador
+ *    assina de lá — padrão Discord, qualidade igual mesmo com sala cheia
+ *    e rede fechada resolvida pelo TURN da Cloudflare.
+ *  - Mesh (fallback, sem Cloudflare ou limite do mês atingido): direto
+ *    do navegador de quem transmite pra cada espectador, com o orçamento
+ *    de upload dividido entre eles.
+ * O modo vem na mensagem 'joined' (mediaMode). Se o SFU falhar no meio,
+ * cai pro mesh automaticamente, sem derrubar a sala.
  */
 // STUN ajuda os dois lados a se acharem; em rede fechada/CGNAT (comum no
 // Brasil) só STUN não basta e a tela fica carregando pra sempre — aí quem
@@ -66,6 +71,15 @@ let pendingIce = new Map();   // mesma chave -> [candidate,...] antes do remoteD
 let tiles = new Map();        // broadcasterId -> { tile, video, nome }
 let naoAssistindo = new Set(); // transmissores que fechei no X (parar de assistir)
 let tentativas = new Map();    // broadcasterId -> retries automáticos seguidos
+let mediaMode = 'mesh';        // 'sfu' (Cloudflare) | 'mesh' (direto)
+let sfuPublishPc = null;       // minha conexão de publicação no SFU
+let sfuSubscribePc = null;     // minha conexão de assinatura no SFU
+let sfuSubscribeSessionId = null;
+let sfuMidToPublisher = new Map(); // mid recebido -> broadcasterId
+let sfuSubscriptions = new Set();  // broadcasterIds que assino no SFU
+let sfuQueue = Promise.resolve();  // serializa operações da mesma sessão
+let sfuPending = new Map();    // requestId -> {resolve, timer}
+let sfuSeq = 0;
 const MAX_TENTATIVAS = 3;
 const TILE_TIMEOUT_MS = 12000; // sem vídeo nesse tempo = mostra erro + tentar de novo
 
@@ -285,6 +299,233 @@ function reconnectNow() {
   connect();
 }
 
+// ------------------------------------------------- Cloudflare SFU
+// Pedidos ao servidor (que chama a API da Cloudflare com o segredo).
+function sfuRequest(action, payload) {
+  return new Promise((resolve) => {
+    const requestId = ++sfuSeq;
+    const timer = setTimeout(() => {
+      sfuPending.delete(requestId);
+      resolve({ ok: false, fallback: 'mesh', error: 'Tempo esgotado.' });
+    }, 15000);
+    sfuPending.set(requestId, { resolve, timer });
+    send({ type: 'sfu-request', requestId, action, ...(payload || {}) });
+  });
+}
+function enqueueSfu(fn) {
+  const run = () => fn();
+  sfuQueue = sfuQueue.then(run, run);
+  return sfuQueue;
+}
+// A API da Cloudflare não usa trickle ICE: espera os candidatos
+// juntarem (com teto) antes de mandar a oferta/resposta.
+function waitIceGathering(pc) {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, 2500);
+    function done() {
+      clearTimeout(timer);
+      pc.removeEventListener('icegatheringstatechange', check);
+      resolve();
+    }
+    function check() {
+      if (pc.iceGatheringState === 'complete') done();
+    }
+    pc.addEventListener('icegatheringstatechange', check);
+  });
+}
+function tocarVideoTile(id, t) {
+  t.video.play().catch(() => {
+    // Autoplay com som bloqueado: toca mudo (imagem aparece) e o som
+    // volta num clique no próprio vídeo.
+    t.video.muted = true;
+    t.video.play().catch(() => { /* segue pro timeout do tile */ });
+    mostrarStatusTile(id, '🔇 Toque no vídeo pra ouvir o som');
+    t.video.addEventListener('click', function desmutar() {
+      t.video.muted = false;
+      mostrarStatusTile(id, '');
+      t.video.removeEventListener('click', desmutar);
+    });
+  });
+}
+
+// Publica minha tela no SFU: UMA cópia 720p60 a 7 Mbps (padrão Discord),
+// não importa quantos assistam. Lança erro se o SFU recusar — quem
+// chama cai pro mesh.
+async function publishSfu(semH264) {
+  stopSfuPublish(false);
+  const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+  sfuPublishPc = pc;
+  const tracks = [];
+  for (const track of localStream.getTracks()) {
+    const transceiver = pc.addTransceiver(track, {
+      direction: 'sendonly', streams: [localStream],
+    });
+    tracks.push({
+      mid: null, // preenchido depois da oferta (mid só existe aí)
+      trackName: track.kind === 'audio' ? 'screen-audio' : 'screen-video',
+      transceiver,
+    });
+    const sender = transceiver.sender;
+    try {
+      const params = sender.getParameters();
+      params.encodings = [{
+        ...(params.encodings && params.encodings[0]),
+        ...(track.kind === 'video'
+          ? { maxBitrate: 7_000_000, maxFramerate: 60, scaleResolutionDownBy: 1.5 }
+          : { maxBitrate: 128_000 }),
+      }];
+      if (track.kind === 'video') params.degradationPreference = 'balanced';
+      await sender.setParameters(params).catch(() => { /* ok */ });
+    } catch { /* segue com o padrão */ }
+    if (track.kind === 'video' && !semH264) {
+      try {
+        const codecs = (RTCRtpSender.getCapabilities('video') || {}).codecs || [];
+        const h264 = codecs.filter((c) => /h264/i.test(c.mimeType));
+        if (h264.length && transceiver.setCodecPreferences) {
+          transceiver.setCodecPreferences(
+            [...h264, ...codecs.filter((c) => !/h264/i.test(c.mimeType))]);
+        }
+      } catch { /* padrão do navegador */ }
+    }
+  }
+  pc.onconnectionstatechange = () => {
+    if (sfuPublishPc !== pc) return;
+    if (pc.connectionState === 'failed' && localStream) {
+      // Publicação caiu: tenta de novo uma vez, depois mesh.
+      publishSfu(true).catch(() => {
+        if (!localStream) return;
+        systemMsg('Conexão com o servidor de vídeo caiu. Usando conexão direta.');
+        for (const p of participants.values()) {
+          if (p.id !== selfId) createPeerForViewer(p.id);
+        }
+      });
+    }
+  };
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  await waitIceGathering(pc);
+  for (const t of tracks) t.mid = t.transceiver.mid;
+  const res = await sfuRequest('publish', {
+    sessionDescription: pc.localDescription,
+    tracks: tracks.map(({ mid, trackName }) => ({ mid, trackName })),
+  });
+  if (!res.ok) {
+    if (sfuPublishPc === pc) sfuPublishPc = null;
+    try { pc.close(); } catch { /* ok */ }
+    throw new Error(res.error || 'SFU recusou a publicação.');
+  }
+  await pc.setRemoteDescription(res.sessionDescription);
+  console.info('[HypesCast] Transmitindo via Cloudflare SFU (720p60, 7 Mbps, 1 cópia).');
+}
+function stopSfuPublish(notifyServer = true) {
+  if (sfuPublishPc) {
+    try { sfuPublishPc.close(); } catch { /* ok */ }
+    sfuPublishPc = null;
+  }
+  if (notifyServer) sfuRequest('unpublish').catch(() => { /* ok */ });
+}
+
+function ensureSfuSubscribePc() {
+  if (sfuSubscribePc &&
+      !['closed', 'failed'].includes(sfuSubscribePc.connectionState)) {
+    return sfuSubscribePc;
+  }
+  if (sfuSubscribePc) { try { sfuSubscribePc.close(); } catch { /* ok */ } }
+  const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+  sfuSubscribePc = pc;
+  sfuSubscribeSessionId = null; // sessão nova no servidor também
+  sfuMidToPublisher.clear();
+  sfuSubscriptions.clear();
+  pc.ontrack = (ev) => {
+    if (sfuSubscribePc !== pc) return;
+    const publisherId = sfuMidToPublisher.get(ev.transceiver.mid);
+    if (!publisherId || naoAssistindo.has(publisherId)) return;
+    const p = participants.get(publisherId);
+    const t = ensureTile(publisherId, p ? p.name : 'Convidado');
+    if (!t.video.srcObject) t.video.srcObject = new MediaStream();
+    if (!t.video.srcObject.getTracks().includes(ev.track)) {
+      t.video.srcObject.addTrack(ev.track);
+    }
+    tocarVideoTile(publisherId, t);
+    updateStage();
+  };
+  pc.onconnectionstatechange = () => {
+    if (sfuSubscribePc !== pc) return;
+    if (pc.connectionState === 'failed') {
+      const ids = [...sfuSubscriptions];
+      sfuSubscribePc = null;
+      sfuSubscribeSessionId = null;
+      sfuSubscriptions.clear();
+      sfuMidToPublisher.clear();
+      for (const id of ids) agendarRetry(id);
+    }
+  };
+  return pc;
+}
+
+// Assina a tela de um transmissor pelo SFU. Serializado: a API exige
+// terminar cada renegociação antes da próxima na mesma sessão.
+function subscribeSfu(publisherId) {
+  return enqueueSfu(async () => {
+    if (mediaMode !== 'sfu' || naoAssistindo.has(publisherId)) return;
+    const pc = ensureSfuSubscribePc();
+    const forceNewSession = !sfuSubscribeSessionId;
+    const res = await sfuRequest('subscribe', { publisherId, forceNewSession });
+    if (!res.ok) throw new Error(res.error || 'SFU recusou a assinatura.');
+    sfuSubscribeSessionId = res.sessionId;
+    for (const t of res.tracks || []) {
+      if (t && !t.errorCode && t.mid != null) {
+        sfuMidToPublisher.set(String(t.mid), publisherId);
+      }
+    }
+    sfuSubscriptions.add(publisherId);
+    await pc.setRemoteDescription(res.sessionDescription);
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    await waitIceGathering(pc);
+    const ren = await sfuRequest('renegotiate', {
+      sessionId: sfuSubscribeSessionId,
+      sessionDescription: pc.localDescription,
+    });
+    if (!ren.ok) throw new Error(ren.error || 'Renegociação recusada.');
+  });
+}
+function closeSfuSubscription(publisherId, notifyServer = true) {
+  sfuSubscriptions.delete(publisherId);
+  for (const [mid, id] of sfuMidToPublisher) {
+    if (id === publisherId) sfuMidToPublisher.delete(mid);
+  }
+  if (notifyServer) {
+    sfuRequest('close-subscription', { publisherId }).catch(() => { /* ok */ });
+  }
+}
+function closeSfuSubscribe() {
+  if (sfuSubscribePc) {
+    try { sfuSubscribePc.close(); } catch { /* ok */ }
+    sfuSubscribePc = null;
+  }
+  sfuSubscribeSessionId = null;
+  sfuSubscriptions.clear();
+  sfuMidToPublisher.clear();
+}
+// Assina com fallback: se o SFU falhar, pede a tela direto (mesh).
+function assistirTransmissor(publisherId, tentativa = 0) {
+  if (mediaMode !== 'sfu' || sfuSubscriptions.has(publisherId)) return;
+  subscribeSfu(publisherId).catch((e) => {
+    // Publicação pode ainda não ter registrado no SFU: espera um pouco
+    // e tenta de novo antes de cair pro mesh.
+    if (tentativa < 3 && !naoAssistindo.has(publisherId)) {
+      setTimeout(() => assistirTransmissor(publisherId, tentativa + 1), 800);
+      return;
+    }
+    console.warn('[HypesCast] SFU falhou, pedindo direto:', e.message);
+    if (!naoAssistindo.has(publisherId)) {
+      send({ type: 'signal', to: publisherId, data: { kind: 'quero-assistir', tentativa: 0 } });
+    }
+  });
+}
+
 // ------------------------------------------------------------- mensagens
 function handleMessage(msg) {
   switch (msg.type) {
@@ -295,6 +536,10 @@ function handleMessage(msg) {
       roomCode = msg.code;
       try { localStorage.setItem('hypescast-ultimo-codigo', msg.code); } catch { /* ok */ }
       if (msg.maxBroadcasters) maxBroadcasters = msg.maxBroadcasters;
+      mediaMode = msg.mediaMode === 'sfu' ? 'sfu' : 'mesh';
+      if (Array.isArray(msg.iceServers) && msg.iceServers.length) {
+        ICE_SERVERS = msg.iceServers; // inclui TURN temporário, se houver
+      }
       participants = new Map(msg.participants.map((p) => [p.id, p]));
       showRoom();
       renderParticipants();
@@ -303,6 +548,7 @@ function handleMessage(msg) {
           ensureTile(p.id, p.name);
           mostrarStatusTile(p.id, 'Conectando…');
           armarTimeoutTile(p.id);
+          assistirTransmissor(p.id); // no mesh, quem transmite me chama
         }
       }
       updateStage();
@@ -310,9 +556,7 @@ function handleMessage(msg) {
       // Se eu estava transmitindo e a conexão caiu, retomo o palco.
       if (localStream) {
         send({ type: 'set-broadcasting', broadcasting: true });
-        for (const p of participants.values()) {
-          if (p.id !== selfId) createPeerForViewer(p.id);
-        }
+        retomarTransmissao();
       }
       break;
     }
@@ -320,8 +564,9 @@ function handleMessage(msg) {
       participants.set(msg.participant.id, msg.participant);
       renderParticipants();
       systemMsg(`${msg.participant.name} entrou.`);
-      // Novo espectador enquanto eu transmito: abro uma conexão para ele.
-      if (localStream && msg.participant.id !== selfId) {
+      // Novo espectador enquanto eu transmito: no mesh abro uma conexão
+      // para ele; no SFU ele assina sozinho da Cloudflare.
+      if (localStream && mediaMode !== 'sfu' && msg.participant.id !== selfId) {
         createPeerForViewer(msg.participant.id);
       }
       break;
@@ -332,6 +577,7 @@ function handleMessage(msg) {
       if (p && p.broadcasting && msg.id !== selfId) tocarSom('parouDeTransmitir');
       participants.delete(msg.id);
       naoAssistindo.delete(msg.id);
+      closeSfuSubscription(msg.id, false); // servidor já limpou
       closePeer('out:' + msg.id);
       closePeer('in:' + msg.id);
       removeTile(msg.id);
@@ -353,11 +599,13 @@ function handleMessage(msg) {
         ensureTile(msg.id, p ? p.name : 'Convidado');
         mostrarStatusTile(msg.id, 'Conectando…');
         armarTimeoutTile(msg.id);
+        assistirTransmissor(msg.id);
       }
       if (!msg.broadcasting && msg.id !== selfId) {
         // Parou de transmitir: limpa o "não assistir" pra próxima
         // transmissão dele aparecer normal de novo.
         naoAssistindo.delete(msg.id);
+        closeSfuSubscription(msg.id, false);
         closePeer('in:' + msg.id);
         removeTile(msg.id);
       }
@@ -368,6 +616,21 @@ function handleMessage(msg) {
     case 'signal':
       handleSignal(msg.from, msg.data).catch((e) => console.warn('signal', e));
       break;
+    case 'sfu-publication':
+      // Publicação pronta no SFU: assina se ainda não estiver assistindo.
+      if (msg.id !== selfId && !naoAssistindo.has(msg.id) && tiles.has(msg.id)) {
+        assistirTransmissor(msg.id);
+      }
+      break;
+    case 'sfu-response': {
+      const pending = sfuPending.get(msg.requestId);
+      if (pending) {
+        clearTimeout(pending.timer);
+        sfuPending.delete(msg.requestId);
+        pending.resolve(msg);
+      }
+      break;
+    }
     case 'chat':
       addChat(msg.name, msg.text, msg.fromId === selfId);
       break;
@@ -528,6 +791,17 @@ function pedirTelaDeNovo(id) {
   const n = tentativas.get(id) || 0;
   mostrarStatusTile(id, n ? `Reconectando… (tentativa ${n + 1})` : 'Conectando…');
   armarTimeoutTile(id);
+  if (mediaMode === 'sfu') {
+    // Fecha a assinatura velha e assina de novo pelo SFU; se falhar,
+    // pede direto pro transmissor (mesh).
+    closeSfuSubscription(id);
+    subscribeSfu(id).catch(() => {
+      if (!naoAssistindo.has(id)) {
+        send({ type: 'signal', to: id, data: { kind: 'quero-assistir', tentativa: n } });
+      }
+    });
+    return;
+  }
   send({ type: 'signal', to: id, data: { kind: 'quero-assistir', tentativa: n } });
 }
 function agendarRetry(id) {
@@ -560,10 +834,15 @@ function removeTile(id) {
 function pararDeAssistir(id) {
   if (id === selfId || !tiles.has(id)) return;
   naoAssistindo.add(id);
-  const t = tiles.get(id);
-  if (t && t.video.srcObject) {
-    for (const track of t.video.srcObject.getTracks()) {
-      try { track.stop(); } catch { /* ok */ }
+  if (mediaMode === 'sfu') {
+    // Fecha a assinatura no SFU: para de baixar (e de contar egress).
+    closeSfuSubscription(id);
+  } else {
+    const t = tiles.get(id);
+    if (t && t.video.srcObject) {
+      for (const track of t.video.srcObject.getTracks()) {
+        try { track.stop(); } catch { /* ok */ }
+      }
     }
   }
   closePeer('in:' + id);
@@ -732,8 +1011,9 @@ function aplicarOrcamentoUpload() {
 const statsAnteriores = new Map();
 window.hypescastStats = async function hypescastStats() {
   const resultado = [];
-  for (const [chave, pc] of peers.entries()) {
-    if (!chave.startsWith('out:')) continue;
+  const saidas = [...peers.entries()].filter(([chave]) => chave.startsWith('out:'));
+  if (sfuPublishPc) saidas.push(['out:cloudflare-sfu', sfuPublishPc]);
+  for (const [chave, pc] of saidas) {
     const relatorio = await pc.getStats();
     let saida = null; let codec = '';
     relatorio.forEach((r) => {
@@ -833,19 +1113,7 @@ async function handleSignal(fromId, data) {
       const p = participants.get(fromId);
       const t = ensureTile(fromId, p ? p.name : 'Convidado');
       t.video.srcObject = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
-      // Autoplay com som pode ser bloqueado e o vídeo fica pausado em
-      // loading infinito: se recusar, toca mudo (imagem aparece) e o
-      // som volta num clique no próprio vídeo.
-      t.video.play().catch(() => {
-        t.video.muted = true;
-        t.video.play().catch(() => { /* segue pro timeout do tile */ });
-        mostrarStatusTile(fromId, '🔇 Toque no vídeo pra ouvir o som');
-        t.video.addEventListener('click', function desmutar() {
-          t.video.muted = false;
-          mostrarStatusTile(fromId, '');
-          t.video.removeEventListener('click', desmutar);
-        });
-      });
+      tocarVideoTile(fromId, t);
       updateStage();
     };
     await pc.setRemoteDescription(data.sdp);
@@ -872,6 +1140,7 @@ async function handleSignal(fromId, data) {
 
 function clearRemoteVideos() {
   naoAssistindo.clear(); // sair/reconectar volta a assistir todo mundo
+  closeSfuSubscribe();
   for (const chave of [...peers.keys()]) {
     if (chave.startsWith('in:')) closePeer(chave);
   }
@@ -959,12 +1228,30 @@ async function startBroadcast(telaInteira) {
   renderParticipants();
   updateStage();
 
+  retomarTransmissao();
+}
+
+// Manda minha tela pra sala: SFU se estiver ligado (1 cópia), senão
+// mesh (1 cópia por espectador). Se o SFU falhar, cai pro mesh.
+function retomarTransmissao() {
+  if (!localStream) return;
+  if (mediaMode === 'sfu') {
+    publishSfu(false).catch((e) => {
+      console.warn('[HypesCast] Publicar no SFU falhou, usando mesh:', e.message);
+      if (!localStream) return;
+      for (const p of participants.values()) {
+        if (p.id !== selfId) createPeerForViewer(p.id);
+      }
+    });
+    return;
+  }
   for (const p of participants.values()) {
     if (p.id !== selfId) createPeerForViewer(p.id);
   }
 }
 
 function stopBroadcast(notifyServer) {
+  stopSfuPublish(notifyServer);
   if (localStream) {
     for (const track of localStream.getTracks()) track.stop();
     localStream = null;
