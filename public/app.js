@@ -395,12 +395,13 @@ async function createPeerForViewer(viewerId) {
   if (!localStream) return;
   const pc = newPeer('out:' + viewerId);
   for (const track of localStream.getTracks()) pc.addTrack(track, localStream);
-  // Prioriza fluidez: mantém a resolução, deixa o bitrate respirar.
+  // Qualidade máxima em primeiro lugar (aprovado pelo Matheus, pode usar
+  // mais internet): 20 Mbps por espectador e nunca sacrificar a resolução.
   const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
   if (sender) {
     const params = sender.getParameters();
-    params.encodings = [{ maxBitrate: 6_000_000, maxFramerate: 60 }];
-    params.degradationPreference = 'maintain-framerate';
+    params.encodings = [{ maxBitrate: 20_000_000, maxFramerate: 60 }];
+    params.degradationPreference = 'maintain-resolution';
     sender.setParameters(params).catch(() => { /* navegador não aceitou */ });
   }
   const offer = await pc.createOffer();
@@ -499,6 +500,12 @@ async function startBroadcast(telaInteira) {
     updateStage(); // cancelou a janela de escolha: volta os botões
     return;
   }
+  // Qualidade máxima: avisa o codificador que é conteúdo com detalhe
+  // (texto/jogo), para ele preservar nitidez em vez de suavizar.
+  try {
+    const videoTrack = localStream.getVideoTracks()[0];
+    if (videoTrack && 'contentHint' in videoTrack) videoTrack.contentHint = 'detail';
+  } catch { /* navegador não aceitou, segue sem */ }
   // Se a pessoa parar pelo botão do próprio navegador, encerra aqui também.
   localStream.getVideoTracks()[0].addEventListener('ended', () => stopBroadcast(true));
 
