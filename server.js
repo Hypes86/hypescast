@@ -32,8 +32,26 @@ const MIME = {
   '.json': 'application/json; charset=utf-8',
 };
 
+// Versão do app: hash dos arquivos principais. O cliente consulta /versao
+// de tempos em tempos; se mudar, mostra o botão "Nova versão — atualizar".
+function appVersion() {
+  const hash = crypto.createHash('sha256');
+  for (const nome of ['index.html', 'styles.css', 'app.js']) {
+    try { hash.update(fs.readFileSync(path.join(PUBLIC_DIR, nome))); }
+    catch { hash.update(nome + ':ausente'); }
+  }
+  return hash.digest('hex').slice(0, 16);
+}
+
 const httpServer = http.createServer((req, res) => {
   const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+  if (urlPath === '/versao') {
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    return res.end(JSON.stringify({ versao: appVersion() }));
+  }
   const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
   const filePath = path.join(PUBLIC_DIR, rel);
   // Nunca servir nada fora de public/
