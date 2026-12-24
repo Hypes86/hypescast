@@ -6,8 +6,11 @@
  * navegador via WebRTC. Aqui só trafegam mensagens pequenas (entrar na sala,
  * chat e a sinalização offer/answer/ICE do WebRTC).
  *
- * Sem banco de dados: as salas vivem na memória e somem quando esvaziam
- * ou quando o servidor reinicia. É o suficiente para uma guilda.
+ * Sem banco de dados: as salas vivem na memória. Sala que esvazia fica
+ * guardada por um período de graça (60 min) pra todo mundo conseguir
+ * atualizar o app e voltar; e entrar com um código válido de sala que
+ * não existe mais recria a sala com o mesmo código. Assim o código/link
+ * antigo sempre funciona.
  */
 const http = require('http');
 const fs = require('fs');
@@ -21,6 +24,10 @@ const MAX_PARTICIPANTS_PER_ROOM = 50;
 const MAX_BROADCASTERS_PER_ROOM = 4;
 const MAX_CHAT_LENGTH = 500;
 const MAX_NAME_LENGTH = 30;
+// Sala vazia sobrevive esse tempo antes de ser apagada (update do app,
+// todo mundo recarrega ao mesmo tempo e precisa voltar pra mesma sala).
+const EMPTY_ROOM_GRACE_MS =
+  Number(process.env.HYPESCAST_EMPTY_ROOM_MS) || 60 * 60 * 1000;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -71,6 +78,8 @@ const httpServer = http.createServer((req, res) => {
 // ---------------------------------------------------------------- salas
 /** code -> Map<participantId, { ws, name, broadcasting }> */
 const rooms = new Map();
+/** code -> timer de apagamento da sala vazia (período de graça) */
+const emptyRoomTimers = new Map();
 const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // sem 0/O/1/I/L
 
 function newRoomCode() {
@@ -100,18 +109,41 @@ function broadcast(room, msg, exceptId) {
 
 function leaveRoom(state) {
   if (!state.code) return;
-  const room = rooms.get(state.code);
+  const code = state.code;
+  const room = rooms.get(code);
   if (room) {
     room.delete(state.id);
     broadcast(room, { type: 'participant-left', id: state.id });
-    if (room.size === 0) rooms.delete(state.code);
+    if (room.size === 0 && !emptyRoomTimers.has(code)) {
+      // Não apaga na hora: guarda a sala vazia pelo período de graça pra
+      // quem saiu (ex.: clicou em Atualizar) voltar pro mesmo código.
+      const timer = setTimeout(() => {
+        emptyRoomTimers.delete(code);
+        const r = rooms.get(code);
+        if (r && r.size === 0) rooms.delete(code);
+      }, EMPTY_ROOM_GRACE_MS);
+      if (timer.unref) timer.unref();
+      emptyRoomTimers.set(code, timer);
+    }
   }
   state.code = null;
 }
 
 function joinRoom(ws, state, code, rawName) {
-  const room = rooms.get(code);
-  if (!room) return send(ws, { type: 'error', message: 'Sala não encontrada. Confira o código.' });
+  let room = rooms.get(code);
+  if (!room) {
+    // Código válido de sala que não existe mais (apagada após a graça ou
+    // servidor reiniciou): recria a sala com o MESMO código, pra sempre
+    // dar pra voltar pelo código/link antigo. Código malformado = erro.
+    if (!/^[A-Z0-9]{6}$/.test(code)) {
+      return send(ws, { type: 'error', message: 'Sala não encontrada. Confira o código.' });
+    }
+    room = new Map();
+    rooms.set(code, room);
+  }
+  // Voltou alguém: cancela o apagamento da sala vazia.
+  const timer = emptyRoomTimers.get(code);
+  if (timer) { clearTimeout(timer); emptyRoomTimers.delete(code); }
   if (room.size >= MAX_PARTICIPANTS_PER_ROOM) {
     return send(ws, { type: 'error', message: 'Sala cheia.' });
   }
