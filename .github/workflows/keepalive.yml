@@ -1,0 +1,28 @@
+name: Keepalive HypesCast
+
+# Mantem o HypesCast acordado no Render gratuito (ele dorme apos ~15 min
+# sem trafego e a primeira abertura pode dar 502 Bad Gateway).
+# Ping leve em /versao a cada 10 minutos.
+# Para desligar: apagar este arquivo ou desativar o workflow na aba Actions.
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping no HypesCast
+        run: |
+          code=$(curl -s -o /dev/null -w "%{http_code}" \
+            --max-time 120 \
+            --retry 5 --retry-delay 15 --retry-all-errors \
+            https://hypescast.onrender.com/versao)
+          echo "HTTP $code"
+          test "$code" = "200"
